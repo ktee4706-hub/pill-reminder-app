@@ -1,0 +1,691 @@
+import { Ionicons } from '@expo/vector-icons';
+import * as AuthSession from 'expo-auth-session';
+import * as Notifications from 'expo-notifications';
+import { StatusBar } from 'expo-status-bar';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  ActivityIndicator,
+  AppState,
+  Platform,
+  Pressable,
+  StyleSheet,
+  Text,
+  View,
+} from 'react-native';
+import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
+import { ActiveAlarmModal, ActiveAlarmPayload } from './src/components/ActiveAlarmModal';
+import { OfflineStatusBanner } from './src/components/OfflineStatusBanner';
+import { GOOGLE_OAUTH_CONFIG } from './src/config/oauth';
+import { DialogProvider, useDialog } from './src/context/DialogContext';
+import { HistoryAndReportScreen } from './src/screens/HistoryAndReportScreen';
+import { MedicationsScreen } from './src/screens/MedicationsScreen';
+import { SettingsScreen } from './src/screens/SettingsScreen';
+import { TodayScreen } from './src/screens/TodayScreen';
+import {
+  startAlarmSound,
+  stopAlarmSound,
+  unlockWebAlarmAudio,
+} from './src/services/alarmAudio';
+import { syncDosesAndDetectMissed } from './src/services/doseEngine';
+import {
+  buildGoogleRedirectUri,
+  completeGoogleSignIn,
+  consumeWebGoogleRedirectCallback,
+  fetchGoogleUserProfile,
+  getEffectiveGoogleClientId,
+  GOOGLE_DISCOVERY,
+  startWebGoogleRedirectSignIn,
+} from './src/services/googleAuth';
+import {
+  configureNotificationForegroundHandler,
+  initializeNotificationChannelAndCategories,
+  NOTIFICATION_ACTION_SKIP,
+  NOTIFICATION_ACTION_SNOOZE,
+  NOTIFICATION_ACTION_TAKEN,
+  rescheduleAllDoseNotifications,
+  scheduleTestAlarmNotification,
+} from './src/services/notifications';
+import { DEFAULT_PRIVACY_SETTINGS, EncryptedPillDatabase } from './src/storage/database';
+import { Colors, Spacing, Typography } from './src/theme/accessibility';
+import {
+  DoseEvent,
+  GoogleAuthProfile,
+  Medication,
+  PrivacySettings,
+  RefillAlert,
+} from './src/types/models';
+
+configureNotificationForegroundHandler();
+
+type TabId = 'today' | 'meds' | 'reports' | 'settings';
+
+export default function App() {
+  return (
+    <SafeAreaProvider>
+      <DialogProvider>
+        <PillReminderContent />
+      </DialogProvider>
+    </SafeAreaProvider>
+  );
+}
+
+function PillReminderContent() {
+  const { showAlert } = useDialog();
+  const dbRef = useRef<EncryptedPillDatabase | null>(null);
+  const triggeredAlarmKeysRef = useRef<Set<string>>(new Set());
+  const testTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const [loading, setLoading] = useState(true);
+  const [activeTab, setActiveTab] = useState<TabId>('today');
+  const [openAddMedModal, setOpenAddMedModal] = useState(false);
+
+  const [medications, setMedications] = useState<Medication[]>([]);
+  const [doses, setDoses] = useState<DoseEvent[]>([]);
+  const [refillAlerts, setRefillAlerts] = useState<RefillAlert[]>([]);
+  const [privacy, setPrivacy] = useState<PrivacySettings>(DEFAULT_PRIVACY_SETTINGS);
+  const [googleUser, setGoogleUser] = useState<GoogleAuthProfile | null>(null);
+  const [authLoading, setAuthLoading] = useState(false);
+
+  const [activeAlarm, setActiveAlarm] = useState<ActiveAlarmPayload | null>(null);
+  const [testAlarmCountdown, setTestAlarmCountdown] = useState(false);
+
+  const redirectUri = buildGoogleRedirectUri();
+  const useBackendCodeFlow =
+    Boolean(GOOGLE_OAUTH_CONFIG.oauthBackendUrl) || Platform.OS !== 'web';
+  const [request, response, promptAsync] = AuthSession.useAuthRequest(
+    {
+      clientId: getEffectiveGoogleClientId(),
+      scopes: GOOGLE_OAUTH_CONFIG.scopes,
+      redirectUri,
+      responseType: useBackendCodeFlow
+        ? AuthSession.ResponseType.Code
+        : AuthSession.ResponseType.Token,
+      usePKCE: useBackendCodeFlow,
+    },
+    GOOGLE_DISCOVERY
+  );
+
+  const triggerDoseAlarm = useCallback(
+    (dose: DoseEvent, currentPrivacy: PrivacySettings) => {
+      const fireAt = dose.snoozedUntil ?? dose.scheduledAt;
+      const triggerKey = `${dose.id}__${fireAt}`;
+      if (triggeredAlarmKeysRef.current.has(triggerKey)) return;
+      triggeredAlarmKeysRef.current.add(triggerKey);
+
+      startAlarmSound();
+      setActiveAlarm({
+        isTest: false,
+        title: currentPrivacy.hideMedNameOnLockScreen
+          ? 'Medication Reminder'
+          : `Time for ${dose.medicationName}`,
+        subtitle: currentPrivacy.hideMedNameOnLockScreen
+          ? 'Scheduled dose is due now.'
+          : `Dosage: ${dose.dosage}${dose.patientLabel ? ` • For ${dose.patientLabel}` : ''}`,
+        dose,
+      });
+    },
+    []
+  );
+
+  const checkDueAlarmsNow = useCallback(
+    (latestDoses: DoseEvent[], currentPrivacy: PrivacySettings) => {
+      const nowMs = Date.now();
+      for (const dose of latestDoses) {
+        if (dose.status !== 'pending' && dose.status !== 'snoozed') continue;
+        const fireAtMs = new Date(dose.snoozedUntil ?? dose.scheduledAt).getTime();
+        // Trigger alarm if due within the last 5 minutes and not yet acknowledged/triggered
+        if (fireAtMs <= nowMs && nowMs - fireAtMs <= 5 * 60_000) {
+          triggerDoseAlarm(dose, currentPrivacy);
+          break;
+        }
+      }
+    },
+    [triggerDoseAlarm]
+  );
+
+  const refreshState = useCallback(
+    async (rescheduleAlarms = true) => {
+      const db = dbRef.current;
+      if (!db) return;
+
+      const currentPrivacy = await db.getPrivacySettings();
+      const currentUser = await db.getGoogleAuthProfile();
+      const sync = await syncDosesAndDetectMissed(db, new Date());
+
+      setPrivacy(currentPrivacy);
+      setGoogleUser(currentUser);
+      setMedications(sync.medications);
+      setDoses(sync.doses);
+      setRefillAlerts(sync.refillAlerts);
+
+      checkDueAlarmsNow(sync.doses, currentPrivacy);
+
+      if (rescheduleAlarms) {
+        await rescheduleAllDoseNotifications(sync.doses, currentPrivacy);
+      }
+    },
+    [checkDueAlarmsNow]
+  );
+
+  useEffect(() => {
+    let mounted = true;
+    async function bootstrap() {
+      try {
+        await initializeNotificationChannelAndCategories();
+        const db = await EncryptedPillDatabase.openDefault();
+        dbRef.current = db;
+
+        if (Platform.OS === 'web') {
+          const webCallback = consumeWebGoogleRedirectCallback();
+          if (webCallback?.type === 'success') {
+            if (mounted) setAuthLoading(true);
+            try {
+              const profile = webCallback.accessToken
+                ? await fetchGoogleUserProfile(webCallback.accessToken, false)
+                : webCallback.code
+                ? await completeGoogleSignIn({
+                    code: webCallback.code,
+                    codeVerifier: webCallback.codeVerifier,
+                    redirectUri,
+                  })
+                : null;
+              if (profile) {
+                await db.saveGoogleAuthProfile(profile);
+                if (mounted) {
+                  setGoogleUser(profile);
+                  showAlert('Signed In', `Connected Google account: ${profile.email}`);
+                }
+              }
+            } catch (authErr) {
+              if (mounted) {
+                showAlert(
+                  'Google Sign-In Failed',
+                  authErr instanceof Error
+                    ? authErr.message
+                    : 'Could not complete sign-in. Offline reminders remain active.'
+                );
+              }
+            } finally {
+              if (mounted) setAuthLoading(false);
+            }
+          } else if (webCallback?.type === 'error' && mounted) {
+            showAlert('Google Sign-In Error', webCallback.message);
+          }
+        }
+
+        if (mounted) {
+          await refreshState(true);
+        }
+      } catch (err) {
+        showAlert(
+          'Storage Error',
+          err instanceof Error ? err.message : 'Unable to open encrypted local database.'
+        );
+      } finally {
+        if (mounted) setLoading(false);
+      }
+    }
+    bootstrap();
+
+    const appStateSub = AppState.addEventListener('change', (nextState) => {
+      if (nextState === 'active') {
+        refreshState(true).catch(() => undefined);
+      }
+    });
+
+    const intervalId = setInterval(() => {
+      refreshState(false).catch(() => undefined);
+    }, 10_000);
+
+    const handleWebUnlock = () => unlockWebAlarmAudio();
+    if (Platform.OS === 'web' && typeof window !== 'undefined') {
+      window.addEventListener('pointerdown', handleWebUnlock, { passive: true });
+      window.addEventListener('keydown', handleWebUnlock, { passive: true });
+    }
+
+    return () => {
+      mounted = false;
+      appStateSub.remove();
+      clearInterval(intervalId);
+      if (Platform.OS === 'web' && typeof window !== 'undefined') {
+        window.removeEventListener('pointerdown', handleWebUnlock);
+        window.removeEventListener('keydown', handleWebUnlock);
+      }
+      if (testTimerRef.current) clearTimeout(testTimerRef.current);
+      stopAlarmSound();
+    };
+  }, [refreshState]);
+
+  // Handle Google OAuth response without blocking offline use
+  useEffect(() => {
+    if (response?.type === 'success') {
+      const accessToken =
+        response.authentication?.accessToken || response.params?.access_token;
+      const code = response.params?.code;
+
+      if (accessToken) {
+        setAuthLoading(true);
+        fetchGoogleUserProfile(accessToken, false)
+          .then(async (profile) => {
+            if (dbRef.current) {
+              await dbRef.current.saveGoogleAuthProfile(profile);
+            }
+            setGoogleUser(profile);
+            showAlert('Signed In', `Connected Google account: ${profile.email}`);
+          })
+          .catch((err) => {
+            showAlert(
+              'Google Sign-In Failed',
+              err instanceof Error
+                ? err.message
+                : 'Could not complete sign-in. Offline reminders remain active.'
+            );
+          })
+          .finally(() => setAuthLoading(false));
+      } else if (code) {
+        setAuthLoading(true);
+        completeGoogleSignIn({
+          code,
+          codeVerifier: request?.codeVerifier,
+          redirectUri,
+        })
+          .then(async (profile) => {
+            if (dbRef.current) {
+              await dbRef.current.saveGoogleAuthProfile(profile);
+            }
+            setGoogleUser(profile);
+            showAlert('Signed In', `Connected Google account: ${profile.email}`);
+          })
+          .catch((err) => {
+            showAlert(
+              'Google Sign-In Failed',
+              err instanceof Error
+                ? err.message
+                : 'Could not complete sign-in. Offline reminders remain active.'
+            );
+          })
+          .finally(() => setAuthLoading(false));
+      }
+    } else if (response?.type === 'error') {
+      showAlert(
+        'Google Sign-In Error',
+        response.error?.message || 'Google sign-in could not be completed.'
+      );
+    }
+  }, [response, request?.codeVerifier, redirectUri, showAlert]);
+
+  const handleStopAlarm = useCallback(() => {
+    stopAlarmSound();
+    setActiveAlarm(null);
+  }, []);
+
+  const handleTaken = useCallback(
+    async (doseId: string) => {
+      unlockWebAlarmAudio();
+      stopAlarmSound();
+      setActiveAlarm(null);
+      const db = dbRef.current;
+      if (!db) return;
+      const result = await db.markDoseTakenAndDecrementRefill(doseId, new Date().toISOString());
+      await refreshState(true);
+      if (result.refillAlert) {
+        showAlert(
+          'Low Stock Refill Alert',
+          `${result.refillAlert.medicationName} only has ${result.refillAlert.remainingPills} pills left.`
+        );
+      }
+    },
+    [refreshState, showAlert]
+  );
+
+  const handleSnooze = useCallback(
+    async (doseId: string) => {
+      unlockWebAlarmAudio();
+      stopAlarmSound();
+      setActiveAlarm(null);
+      const db = dbRef.current;
+      if (!db) return;
+      const currentPrivacy = await db.getPrivacySettings();
+      const snoozedUntil = new Date(
+        Date.now() + currentPrivacy.snoozeMinutes * 60_000
+      ).toISOString();
+      await db.snoozeDose(doseId, snoozedUntil);
+      await refreshState(true);
+    },
+    [refreshState]
+  );
+
+  const handleSkip = useCallback(
+    async (doseId: string) => {
+      unlockWebAlarmAudio();
+      stopAlarmSound();
+      setActiveAlarm(null);
+      const db = dbRef.current;
+      if (!db) return;
+      await db.markDoseSkipped(doseId, new Date().toISOString());
+      await refreshState(true);
+    },
+    [refreshState]
+  );
+
+  const handleTriggerTestAlarm = useCallback(async () => {
+    unlockWebAlarmAudio();
+    if (testTimerRef.current) {
+      clearTimeout(testTimerRef.current);
+      testTimerRef.current = null;
+    }
+    setTestAlarmCountdown(true);
+    await scheduleTestAlarmNotification(privacy);
+
+    testTimerRef.current = setTimeout(() => {
+      testTimerRef.current = null;
+      setTestAlarmCountdown(false);
+      startAlarmSound();
+      setActiveAlarm({
+        isTest: true,
+        title: privacy.hideMedNameOnLockScreen
+          ? 'Medication Reminder (Test)'
+          : 'Vitamin D3 (1000 IU)',
+        subtitle: 'Your loud medication alarm is ringing. Tap Stop Alarm or Snooze to silence.',
+      });
+    }, 3000);
+  }, [privacy]);
+
+  const handleSnoozeTestAlarm = useCallback(() => {
+    stopAlarmSound();
+    setActiveAlarm(null);
+    if (testTimerRef.current) {
+      clearTimeout(testTimerRef.current);
+      testTimerRef.current = null;
+    }
+    const snoozeMs = privacy.snoozeMinutes * 60_000;
+    showAlert(
+      'Test Alarm Snoozed',
+      `Silenced for ${privacy.snoozeMinutes} minute(s) (in-app test timer).`
+    );
+    testTimerRef.current = setTimeout(() => {
+      testTimerRef.current = null;
+      startAlarmSound();
+      setActiveAlarm({
+        isTest: true,
+        title: privacy.hideMedNameOnLockScreen
+          ? 'Medication Reminder (Test)'
+          : 'Vitamin D3 (1000 IU)',
+        subtitle: 'Snoozed test alarm is ringing again.',
+      });
+    }, snoozeMs);
+  }, [privacy]);
+
+  // Listen to foreground notifications & interactive actions (Taken / Snooze / Skip) on native mobile
+  useEffect(() => {
+    if (Platform.OS === 'web') return;
+
+    const receivedSub = Notifications.addNotificationReceivedListener((notification) => {
+      const data = notification.request.content.data as
+        | { doseId?: string; isTest?: boolean }
+        | undefined;
+      if (data?.isTest) {
+        startAlarmSound();
+        return;
+      }
+      if (data?.doseId) {
+        const matched = doses.find((d) => d.id === data.doseId);
+        if (matched && (matched.status === 'pending' || matched.status === 'snoozed')) {
+          triggerDoseAlarm(matched, privacy);
+        }
+      }
+    });
+
+    const responseSub = Notifications.addNotificationResponseReceivedListener((notifResponse) => {
+      const data = notifResponse.notification.request.content.data as { doseId?: string } | undefined;
+      const doseId = data?.doseId;
+      if (!doseId) return;
+
+      if (notifResponse.actionIdentifier === NOTIFICATION_ACTION_TAKEN) {
+        handleTaken(doseId).catch(() => undefined);
+      } else if (notifResponse.actionIdentifier === NOTIFICATION_ACTION_SNOOZE) {
+        handleSnooze(doseId).catch(() => undefined);
+      } else if (notifResponse.actionIdentifier === NOTIFICATION_ACTION_SKIP) {
+        handleSkip(doseId).catch(() => undefined);
+      }
+    });
+
+    return () => {
+      receivedSub.remove();
+      responseSub.remove();
+    };
+  }, [doses, privacy, triggerDoseAlarm, handleTaken, handleSnooze, handleSkip]);
+
+  const handleSaveMedication = async (med: Medication) => {
+    unlockWebAlarmAudio();
+    const db = dbRef.current;
+    if (!db) return;
+    await db.saveMedication(med);
+    await refreshState(true);
+  };
+
+  const handleDeleteMedication = async (medId: string) => {
+    if (activeAlarm?.dose?.medicationId === medId) {
+      stopAlarmSound();
+      setActiveAlarm(null);
+    }
+    const db = dbRef.current;
+    if (!db) return;
+    await db.deleteMedication(medId);
+    await refreshState(true);
+  };
+
+  const handleQuickRefill = async (medId: string, amount = 30) => {
+    const db = dbRef.current;
+    if (!db) return;
+    const updated = await db.addRefillPills(medId, amount, new Date().toISOString());
+    await refreshState(false);
+    showAlert('Refill Recorded', `${updated.name} now has ${updated.totalPills} pills.`);
+  };
+
+  const handleUpdatePrivacy = async (next: PrivacySettings) => {
+    const db = dbRef.current;
+    if (!db) return;
+    await db.savePrivacySettings(next);
+    setPrivacy(next);
+    await rescheduleAllDoseNotifications(doses, next);
+  };
+
+  const handleGoogleSignIn = useCallback(() => {
+    if (Platform.OS === 'web') {
+      setAuthLoading(true);
+      startWebGoogleRedirectSignIn({
+        useCodeFlow: Boolean(GOOGLE_OAUTH_CONFIG.oauthBackendUrl),
+      }).catch((err) => {
+        setAuthLoading(false);
+        showAlert(
+          'Google Sign-In Error',
+          err instanceof Error ? err.message : 'Unable to start Google Sign-In.'
+        );
+      });
+      return;
+    }
+    promptAsync();
+  }, [promptAsync, showAlert]);
+
+  const handleGoogleSignOut = async () => {
+    const db = dbRef.current;
+    if (!db) return;
+    await db.saveGoogleAuthProfile(null);
+    setGoogleUser(null);
+  };
+
+  if (loading) {
+    return (
+      <SafeAreaView style={styles.loadingScreen}>
+        <ActivityIndicator size="large" color={Colors.primary} />
+        <Text style={styles.loadingText} allowFontScaling>
+          Unlocking encrypted medication storage...
+        </Text>
+      </SafeAreaView>
+    );
+  }
+
+  return (
+    <SafeAreaView style={styles.root} edges={['top', 'bottom']}>
+        <StatusBar style="dark" />
+        <OfflineStatusBanner googleUser={googleUser} />
+
+        <ActiveAlarmModal
+          alarm={activeAlarm}
+          snoozeMinutes={privacy.snoozeMinutes}
+          onStop={handleStopAlarm}
+          onSnooze={() => {
+            if (activeAlarm?.isTest) {
+              handleSnoozeTestAlarm();
+            } else if (activeAlarm?.dose) {
+              handleSnooze(activeAlarm.dose.id).catch(() => undefined);
+            } else {
+              handleStopAlarm();
+            }
+          }}
+          onTaken={
+            activeAlarm?.dose
+              ? () => {
+                  if (activeAlarm.dose) {
+                    handleTaken(activeAlarm.dose.id).catch(() => undefined);
+                  }
+                }
+              : undefined
+          }
+        />
+
+        <View style={styles.body}>
+          {activeTab === 'today' ? (
+            <TodayScreen
+              medications={medications}
+              doses={doses}
+              refillAlerts={refillAlerts}
+              snoozeMinutes={privacy.snoozeMinutes}
+              onTaken={handleTaken}
+              onSnooze={handleSnooze}
+              onSkip={handleSkip}
+              onQuickRefill={(id) => handleQuickRefill(id, 30)}
+              onNavigateAddMedication={() => {
+                setOpenAddMedModal(true);
+                setActiveTab('meds');
+              }}
+            />
+          ) : activeTab === 'meds' ? (
+            <MedicationsScreen
+              medications={medications}
+              onSaveMedication={handleSaveMedication}
+              onDeleteMedication={handleDeleteMedication}
+              onQuickRefill={handleQuickRefill}
+              openAddOnMount={openAddMedModal}
+              onHandledOpenAdd={() => setOpenAddMedModal(false)}
+            />
+          ) : activeTab === 'reports' ? (
+            <HistoryAndReportScreen
+              medications={medications}
+              doses={doses}
+              googleUser={googleUser}
+            />
+          ) : (
+            <SettingsScreen
+              privacy={privacy}
+              googleUser={googleUser}
+              authReady={Platform.OS === 'web' ? true : Boolean(request)}
+              authLoading={authLoading}
+              testAlarmCountdown={testAlarmCountdown}
+              onUpdatePrivacy={handleUpdatePrivacy}
+              onTriggerTestAlarm={handleTriggerTestAlarm}
+              onGoogleSignIn={handleGoogleSignIn}
+              onGoogleSignOut={handleGoogleSignOut}
+            />
+          )}
+        </View>
+
+        <View style={styles.tabBar} accessibilityRole="tablist">
+          {(
+            [
+              { id: 'today', label: 'Today', icon: 'today' },
+              { id: 'meds', label: 'Meds', icon: 'medkit' },
+              { id: 'reports', label: 'Report', icon: 'document-text' },
+              { id: 'settings', label: 'Alerts', icon: 'settings' },
+            ] as const
+          ).map((tab) => {
+            const active = activeTab === tab.id;
+            return (
+              <Pressable
+                key={tab.id}
+                onPress={() => {
+                  unlockWebAlarmAudio();
+                  setActiveTab(tab.id);
+                }}
+                accessibilityRole="tab"
+                accessibilityState={{ selected: active }}
+                accessibilityLabel={tab.label}
+                style={[styles.tabItem, active && styles.tabItemActive]}
+              >
+                <Ionicons
+                  name={tab.icon}
+                  size={26}
+                  color={active ? Colors.primary : Colors.textMuted}
+                />
+                <Text
+                  style={[styles.tabLabel, active && styles.tabLabelActive]}
+                  allowFontScaling
+                >
+                  {tab.label}
+                </Text>
+              </Pressable>
+            );
+          })}
+        </View>
+      </SafeAreaView>
+  );
+}
+
+const styles = StyleSheet.create({
+  root: { flex: 1, backgroundColor: Colors.surface },
+  body: { flex: 1, backgroundColor: Colors.background },
+  loadingScreen: {
+    flex: 1,
+    justifyContent: 'center',
+    alignItems: 'center',
+    backgroundColor: Colors.background,
+    padding: Spacing.lg,
+    gap: 14,
+  },
+  loadingText: {
+    fontSize: Typography.bodyLarge,
+    fontWeight: '700',
+    color: Colors.textPrimary,
+    textAlign: 'center',
+  },
+  tabBar: {
+    flexDirection: 'row',
+    backgroundColor: Colors.surface,
+    borderTopWidth: 2,
+    borderTopColor: Colors.borderStrong,
+    paddingVertical: 4,
+  },
+  tabItem: {
+    flex: 1,
+    minHeight: 62,
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 3,
+    paddingVertical: 6,
+  },
+  tabItemActive: {
+    backgroundColor: Colors.primaryLight,
+    borderTopWidth: 3,
+    borderTopColor: Colors.primary,
+  },
+  tabLabel: {
+    fontSize: 14,
+    fontWeight: '700',
+    color: Colors.textMuted,
+  },
+  tabLabelActive: {
+    color: Colors.primary,
+    fontWeight: '900',
+  },
+});
