@@ -55,6 +55,7 @@ export const MedicationsScreen: React.FC<Props> = ({
   const [modalVisible, setModalVisible] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
 
   const [name, setName] = useState('');
   const [dosage, setDosage] = useState('');
@@ -128,7 +129,10 @@ export const MedicationsScreen: React.FC<Props> = ({
 
   const addCustomTime = () => {
     const trimmed = customTimeInput.trim();
-    if (!trimmed) return;
+    if (!trimmed) {
+      setFormError('Enter a time in 24-hour HH:MM format (e.g., 14:30) before tapping Add Time.');
+      return;
+    }
     try {
       const { hour, minute } = parseTimeOfDay(trimmed);
       const normalized = `${hour.toString().padStart(2, '0')}:${minute.toString().padStart(2, '0')}`;
@@ -196,8 +200,15 @@ export const MedicationsScreen: React.FC<Props> = ({
       updatedAt: nowIso,
     };
 
-    await onSaveMedication(med);
-    setModalVisible(false);
+    try {
+      setSaving(true);
+      await onSaveMedication(med);
+      setModalVisible(false);
+    } catch (err) {
+      setFormError(err instanceof Error ? err.message : 'Unable to save medication.');
+    } finally {
+      setSaving(false);
+    }
   };
 
   const confirmDelete = (med: Medication) => {
@@ -283,7 +294,9 @@ export const MedicationsScreen: React.FC<Props> = ({
                     variant="outline"
                     compact
                     style={{ flex: 1 }}
-                    onPress={() => onQuickRefill(med.id, 30)}
+                    onPress={() => {
+                      onQuickRefill(med.id, 30).catch(() => undefined);
+                    }}
                   />
                   <AccessibleButton
                     label="Delete"
@@ -466,6 +479,25 @@ export const MedicationsScreen: React.FC<Props> = ({
                   );
                 })}
               </View>
+              {timesOfDay.filter((t) => !PRESET_TIMES.some((p) => p.value === t)).length > 0 ? (
+                <View style={styles.chipRow}>
+                  {timesOfDay
+                    .filter((t) => !PRESET_TIMES.some((p) => p.value === t))
+                    .map((custom) => (
+                      <Pressable
+                        key={custom}
+                        onPress={() => toggleTimePreset(custom)}
+                        accessibilityRole="button"
+                        accessibilityLabel={`Remove custom time ${custom}`}
+                        style={[styles.chip, styles.chipActive]}
+                      >
+                        <Text style={[styles.chipText, styles.chipTextActive]} allowFontScaling>
+                          {custom} ×
+                        </Text>
+                      </Pressable>
+                    ))}
+                </View>
+              ) : null}
               <View style={styles.customTimeRow}>
                 <TextInput
                   style={[styles.input, { flex: 1, marginBottom: 0 }]}
@@ -539,10 +571,13 @@ export const MedicationsScreen: React.FC<Props> = ({
           ) : null}
 
           <AccessibleButton
-            label="Save Medication"
+            label={saving ? 'Saving...' : 'Save Medication'}
             icon="checkmark-circle"
             variant="taken"
-            onPress={handleSave}
+            disabled={saving}
+            onPress={() => {
+              handleSave().catch(() => undefined);
+            }}
             style={{ marginTop: Spacing.md }}
           />
         </ScrollView>

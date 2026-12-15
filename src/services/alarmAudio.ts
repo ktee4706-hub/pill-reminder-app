@@ -1,30 +1,48 @@
-import { Platform, Vibration } from 'react-native';
+import { Platform } from 'react-native';
+
+interface WebOscillatorLike {
+  type: string;
+  frequency: { setValueAtTime(value: number, time: number): void };
+  connect(dest: unknown): void;
+  start(time?: number): void;
+  stop(time?: number): void;
+  disconnect?(): void;
+}
+
+interface WebGainLike {
+  gain: {
+    setValueAtTime(value: number, time: number): void;
+    linearRampToValueAtTime(value: number, time: number): void;
+    exponentialRampToValueAtTime(value: number, time: number): void;
+  };
+  connect(dest: unknown): void;
+  disconnect?(): void;
+}
 
 interface WebAudioContextLike {
   state: string;
   currentTime: number;
   destination: unknown;
   resume(): Promise<void>;
-  createOscillator(): {
-    type: string;
-    frequency: { setValueAtTime(value: number, time: number): void };
-    connect(dest: unknown): void;
-    start(time?: number): void;
-    stop(time?: number): void;
-  };
-  createGain(): {
-    gain: {
-      setValueAtTime(value: number, time: number): void;
-      linearRampToValueAtTime(value: number, time: number): void;
-      exponentialRampToValueAtTime(value: number, time: number): void;
-    };
-    connect(dest: unknown): void;
-  };
+  createOscillator(): WebOscillatorLike;
+  createGain(): WebGainLike;
 }
 
-let sharedAudioCtx: WebAudioContextLike | null = null;
-let alarmLoopTimer: ReturnType<typeof setInterval> | null = null;
-let isRinging = false;
+const controller: {
+  audioCtx: WebAudioContextLike | null;
+  countdownTimer: ReturnType<typeof setTimeout> | null;
+  loopTimer: ReturnType<typeof setInterval> | null;
+  activeOscillators: Set<WebOscillatorLike>;
+  activeGains: Set<WebGainLike>;
+  isRinging: boolean;
+} = {
+  audioCtx: null,
+  countdownTimer: null,
+  loopTimer: null,
+  activeOscillators: new Set(),
+  activeGains: new Set(),
+  isRinging: false,
+};
 
 function getWebAudioContext(): WebAudioContextLike | null {
   if (Platform.OS !== 'web') return null;
@@ -34,10 +52,10 @@ function getWebAudioContext(): WebAudioContextLike | null {
   };
   const Ctor = g.AudioContext || g.webkitAudioContext;
   if (!Ctor) return null;
-  if (!sharedAudioCtx) {
-    sharedAudioCtx = new Ctor();
+  if (!controller.audioCtx) {
+    controller.audioCtx = new Ctor();
   }
-  return sharedAudioCtx;
+  return controller.audioCtx;
 }
 
 /**
@@ -54,7 +72,6 @@ export function unlockWebAlarmAudio(): void {
 
 function playSingleAlarmBurst(ctx: WebAudioContextLike): void {
   const now = ctx.currentTime;
-  // Two loud alternating high-attention alarm beeps (880 Hz -> 1175 Hz -> 880 Hz)
   const pulses = [
     { offset: 0.0, freq: 880, dur: 0.22 },
     { offset: 0.26, freq: 1174.66, dur: 0.22 },
@@ -76,18 +93,41 @@ function playSingleAlarmBurst(ctx: WebAudioContextLike): void {
     osc.connect(gain);
     gain.connect(ctx.destination);
 
+    controller.activeOscillators.add(osc);
+    controller.activeGains.add(gain);
+
     osc.start(now + p.offset);
     osc.stop(now + p.offset + p.dur + 0.01);
   }
 }
 
+export function setScheduledTestNotificationId(_id: string | null): void {}
+
+export function scheduleAlarmCountdown(delayMs: number, onTrigger: () => void): void {
+  cancelAlarmCountdown();
+  controller.countdownTimer = setTimeout(() => {
+    controller.countdownTimer = null;
+    onTrigger();
+  }, delayMs);
+}
+
+export function cancelAlarmCountdown(): void {
+  if (controller.countdownTimer !== null) {
+    clearTimeout(controller.countdownTimer);
+    controller.countdownTimer = null;
+  }
+}
+
+export function isAlarmCountdownActive(): boolean {
+  return controller.countdownTimer !== null;
+}
+
 /**
- * Starts a loud, repeating medication alarm tone (Web Audio API on web;
- * repeating vibration + native alarm channel on mobile).
+ * Starts a loud, repeating medication alarm tone via Web Audio API.
  */
-export function startAlarmSound(): void {
-  if (isRinging) return;
-  isRinging = true;
+export async function startAlarmSound(): Promise<void> {
+  if (controller.isRinging) return;
+  controller.isRinging = true;
 
   if (Platform.OS === 'web') {
     const ctx = getWebAudioContext();
@@ -96,8 +136,8 @@ export function startAlarmSound(): void {
         ctx.resume().catch(() => undefined);
       }
       playSingleAlarmBurst(ctx);
-      alarmLoopTimer = setInterval(() => {
-        if (!isRinging) return;
+      controller.loopTimer = setInterval(() => {
+        if (!controller.isRinging) return;
         const activeCtx = getWebAudioContext();
         if (activeCtx) {
           if (activeCtx.state === 'suspended') {
@@ -107,27 +147,41 @@ export function startAlarmSound(): void {
         }
       }, 1250);
     }
-    return;
   }
-
-  // Native Android / iOS repeating alert vibration alongside system alarm notification sound
-  Vibration.vibrate([0, 600, 300, 600, 300], true);
 }
 
 /**
- * Immediately silences any active repeating alarm tone and vibration.
+ * Immediately clears all countdown/loop timers and stops any active alarm oscillators.
  */
-export function stopAlarmSound(): void {
-  isRinging = false;
-  if (alarmLoopTimer !== null) {
-    clearInterval(alarmLoopTimer);
-    alarmLoopTimer = null;
+export async function stopAlarmSound(): Promise<void> {
+  controller.isRinging = false;
+  cancelAlarmCountdown();
+
+  if (controller.loopTimer !== null) {
+    clearInterval(controller.loopTimer);
+    controller.loopTimer = null;
   }
-  if (Platform.OS !== 'web') {
-    Vibration.cancel();
+
+  for (const osc of controller.activeOscillators) {
+    try {
+      osc.stop(0);
+      osc.disconnect?.();
+    } catch {
+      // Oscillator may have already finished
+    }
   }
+  controller.activeOscillators.clear();
+
+  for (const gain of controller.activeGains) {
+    try {
+      gain.disconnect?.();
+    } catch {
+      // Ignore already-disconnected nodes
+    }
+  }
+  controller.activeGains.clear();
 }
 
 export function isAlarmSoundRinging(): boolean {
-  return isRinging;
+  return controller.isRinging;
 }

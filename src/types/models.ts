@@ -57,6 +57,7 @@ export interface GoogleAuthProfile {
   email: string;
   name: string;
   picture?: string;
+  idToken?: string;
   signedInAt: string;
   verifiedByServer: boolean;
 }

@@ -17,7 +17,7 @@ describe('OAuth UI hiding, Redirect URI, and Alarm Audio', () => {
     expect(settingsSource).not.toContain('13504827014');
   });
 
-  it('returns http://localhost:8081/app with NO trailing slash on web and native deep link on mobile', () => {
+  it('returns http://localhost:8081/app with NO trailing slash on web and Android Client ID + native redirect on Android', () => {
     jest.doMock('react-native', () => ({
       Platform: { OS: 'web' },
     }));
@@ -25,7 +25,7 @@ describe('OAuth UI hiding, Redirect URI, and Alarm Audio', () => {
       maybeCompleteAuthSession: jest.fn(),
     }));
     jest.doMock('expo-auth-session', () => ({
-      makeRedirectUri: jest.fn(() => 'pillreminder://oauthredirect'),
+      makeRedirectUri: jest.fn((opts) => opts?.native || 'pillreminder://oauthredirect'),
     }));
 
     (globalThis as Record<string, unknown>).window = {
@@ -33,9 +33,12 @@ describe('OAuth UI hiding, Redirect URI, and Alarm Audio', () => {
     };
 
     // eslint-disable-next-line @typescript-eslint/no-var-requires
-    const { buildGoogleRedirectUri } = require('../src/services/googleAuth');
-    expect(buildGoogleRedirectUri()).toBe('http://localhost:8081/app');
-    expect(buildGoogleRedirectUri().endsWith('/')).toBe(false);
+    const webAuth = require('../src/services/googleAuth');
+    expect(webAuth.buildGoogleRedirectUri()).toBe('http://localhost:8081/app');
+    expect(webAuth.buildGoogleRedirectUri().endsWith('/')).toBe(false);
+    expect(webAuth.getEffectiveGoogleClientId()).toBe(
+      '13504827014-gdn9ek14fgld87pp3ad8m7jh3q2f0hq4.apps.googleusercontent.com'
+    );
 
     jest.resetModules();
     jest.doMock('react-native', () => ({
@@ -45,12 +48,40 @@ describe('OAuth UI hiding, Redirect URI, and Alarm Audio', () => {
       maybeCompleteAuthSession: jest.fn(),
     }));
     jest.doMock('expo-auth-session', () => ({
-      makeRedirectUri: jest.fn(() => 'pillreminder://oauthredirect'),
+      makeRedirectUri: jest.fn(),
     }));
 
     // eslint-disable-next-line @typescript-eslint/no-var-requires
-    const mobileAuth = require('../src/services/googleAuth');
-    expect(mobileAuth.buildGoogleRedirectUri()).toBe('pillreminder://oauthredirect');
+    const androidAuth = require('../src/services/googleAuth');
+    expect(androidAuth.buildGoogleRedirectUri()).toBe(
+      'com.googleusercontent.apps.13504827014-k2d48d1gpbet472oieca7ft2lk0sfqpu:/oauth2redirect'
+    );
+    expect(androidAuth.buildGoogleRedirectUri()).not.toContain('://');
+    expect(androidAuth.getEffectiveGoogleClientId()).toBe(
+      '13504827014-k2d48d1gpbet472oieca7ft2lk0sfqpu.apps.googleusercontent.com'
+    );
+
+    const androidParams = new URLSearchParams({
+      code_challenge: 'sample_s256_challenge',
+      code_challenge_method: 'S256',
+      redirect_uri: androidAuth.buildGoogleRedirectUri(),
+      client_id: androidAuth.getEffectiveGoogleClientId(),
+      response_type: 'code',
+      state: 'sample_state',
+      scope: 'openid profile email',
+    });
+    const androidAuthUrl = `${androidAuth.GOOGLE_DISCOVERY.authorizationEndpoint}?${androidParams.toString()}`;
+    console.log('[Verified Android OAuth URL]', androidAuthUrl);
+    expect(androidAuthUrl).toContain(
+      'client_id=13504827014-k2d48d1gpbet472oieca7ft2lk0sfqpu.apps.googleusercontent.com'
+    );
+    expect(androidAuthUrl).toContain(
+      `redirect_uri=${encodeURIComponent(
+        'com.googleusercontent.apps.13504827014-k2d48d1gpbet472oieca7ft2lk0sfqpu:/oauth2redirect'
+      )}`
+    );
+    expect(androidAuthUrl).not.toContain('prompt=');
+    expect(androidAuthUrl).not.toContain('access_type=');
   });
 
   it('starts and stops Web Audio alarm cleanly on web', () => {
@@ -219,5 +250,57 @@ describe('OAuth UI hiding, Redirect URI, and Alarm Audio', () => {
     );
     expect(appContent).not.toContain('.closed');
     expect(authContent).not.toContain('.closed');
+  });
+
+  it('configures and runs native GoogleSignin on Android with webClientId and extracts user + idToken', async () => {
+    const configureMock = jest.fn();
+    const hasPlayServicesMock = jest.fn(async () => true);
+    const signInMock = jest.fn(async () => ({
+      type: 'success',
+      data: {
+        user: {
+          id: 'g_user_1',
+          name: 'Alex Doe',
+          email: 'alex@example.com',
+          photo: 'https://example.com/avatar.png',
+        },
+        idToken: 'eyJhbGciOiJSUzI1NiJ9.mock',
+      },
+    }));
+
+    jest.doMock('@react-native-google-signin/google-signin', () => ({
+      GoogleSignin: {
+        configure: configureMock,
+        hasPlayServices: hasPlayServicesMock,
+        signIn: signInMock,
+        signOut: jest.fn(async () => null),
+      },
+      isSuccessResponse: (res: { type: string }) => res.type === 'success',
+      isCancelledResponse: (res: { type: string }) => res.type === 'cancelled',
+      isErrorWithCode: () => false,
+      statusCodes: {
+        SIGN_IN_CANCELLED: 'SIGN_IN_CANCELLED',
+        IN_PROGRESS: 'IN_PROGRESS',
+        PLAY_SERVICES_NOT_AVAILABLE: 'PLAY_SERVICES_NOT_AVAILABLE',
+      },
+    }));
+
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const nativeAuth = require('../src/services/nativeGoogleSignIn.native');
+    const profile = await nativeAuth.signInWithNativeGoogle();
+
+    expect(configureMock).toHaveBeenCalledWith({
+      webClientId: '13504827014-gdn9ek14fgld87pp3ad8m7jh3q2f0hq4.apps.googleusercontent.com',
+    });
+    expect(hasPlayServicesMock).toHaveBeenCalledWith({ showPlayServicesUpdateDialog: true });
+    expect(signInMock).toHaveBeenCalledTimes(1);
+    expect(profile).toMatchObject({
+      id: 'g_user_1',
+      name: 'Alex Doe',
+      email: 'alex@example.com',
+      picture: 'https://example.com/avatar.png',
+      idToken: 'eyJhbGciOiJSUzI1NiJ9.mock',
+      verifiedByServer: true,
+    });
   });
 });

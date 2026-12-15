@@ -29,6 +29,7 @@ interface Props {
   testAlarmCountdown: boolean;
   onUpdatePrivacy: (next: PrivacySettings) => Promise<void>;
   onTriggerTestAlarm: () => Promise<void>;
+  onCancelTestAlarm: () => Promise<void>;
   onGoogleSignIn: () => void;
   onGoogleSignOut: () => Promise<void>;
 }
@@ -41,6 +42,7 @@ export const SettingsScreen: React.FC<Props> = ({
   testAlarmCountdown,
   onUpdatePrivacy,
   onTriggerTestAlarm,
+  onCancelTestAlarm,
   onGoogleSignIn,
   onGoogleSignOut,
 }) => {
@@ -48,16 +50,23 @@ export const SettingsScreen: React.FC<Props> = ({
 
   const handleRequestPermissions = async () => {
     unlockWebAlarmAudio();
-    const res = await requestAlarmNotificationPermissions();
-    if (res.granted) {
+    try {
+      const res = await requestAlarmNotificationPermissions();
+      if (res.granted) {
+        showAlert(
+          'Alarms Enabled',
+          'Notifications are allowed. For maximum reliability in Silent/DND mode, also review the OS steps below.'
+        );
+      } else {
+        showAlert(
+          'Permission Needed',
+          'Please enable Notifications in your phone or browser settings so medication alarms can alert you.'
+        );
+      }
+    } catch (err) {
       showAlert(
-        'Alarms Enabled',
-        'Notifications are allowed. For maximum reliability in Silent/DND mode, also review the OS steps below.'
-      );
-    } else {
-      showAlert(
-        'Permission Needed',
-        'Please enable Notifications in your phone or browser settings so medication alarms can alert you.'
+        'Permission Error',
+        err instanceof Error ? err.message : 'Unable to check notification permissions.'
       );
     }
   };
@@ -65,7 +74,16 @@ export const SettingsScreen: React.FC<Props> = ({
   const handleTestAlarm = () => {
     // Must run synchronously inside user click so Chrome/Edge permits loud Web Audio playback.
     unlockWebAlarmAudio();
-    onTriggerTestAlarm().catch(() => undefined);
+    if (testAlarmCountdown) {
+      onCancelTestAlarm().catch(() => undefined);
+      return;
+    }
+    onTriggerTestAlarm().catch((err) => {
+      showAlert(
+        'Test Alarm Error',
+        err instanceof Error ? err.message : 'Unable to start test alarm.'
+      );
+    });
   };
 
   return (
@@ -97,12 +115,11 @@ export const SettingsScreen: React.FC<Props> = ({
           <AccessibleButton
             label={
               testAlarmCountdown
-                ? 'Alarm Ringing in 3 sec...'
+                ? 'Cancel Test Alarm (Ringing in 3s...)'
                 : 'Test Loud Alarm (3 sec)'
             }
-            icon="alarm"
-            variant="taken"
-            disabled={testAlarmCountdown}
+            icon={testAlarmCountdown ? 'close-circle' : 'alarm'}
+            variant={testAlarmCountdown ? 'danger' : 'taken'}
             onPress={handleTestAlarm}
           />
         </View>
@@ -131,19 +148,25 @@ export const SettingsScreen: React.FC<Props> = ({
                   label="Open DND Access Settings"
                   variant="outline"
                   compact
-                  onPress={openAndroidDndAccessSettings}
+                  onPress={() => {
+                    openAndroidDndAccessSettings().catch(() => undefined);
+                  }}
                 />
                 <AccessibleButton
                   label="Open Exact Alarm Settings"
                   variant="outline"
                   compact
-                  onPress={openAndroidExactAlarmSettings}
+                  onPress={() => {
+                    openAndroidExactAlarmSettings().catch(() => undefined);
+                  }}
                 />
                 <AccessibleButton
                   label="Open App Notification Settings"
                   variant="outline"
                   compact
-                  onPress={openDeviceNotificationSettings}
+                  onPress={() => {
+                    openDeviceNotificationSettings().catch(() => undefined);
+                  }}
                 />
               </View>
             </>
@@ -162,7 +185,9 @@ export const SettingsScreen: React.FC<Props> = ({
                 label="Open iOS Notification Settings"
                 variant="outline"
                 compact
-                onPress={openDeviceNotificationSettings}
+                onPress={() => {
+                  openDeviceNotificationSettings().catch(() => undefined);
+                }}
                 style={{ marginTop: 8 }}
               />
             </>
@@ -200,9 +225,9 @@ export const SettingsScreen: React.FC<Props> = ({
           </View>
           <Switch
             value={privacy.hideMedNameOnLockScreen}
-            onValueChange={(val) =>
-              onUpdatePrivacy({ ...privacy, hideMedNameOnLockScreen: val })
-            }
+            onValueChange={(val) => {
+              onUpdatePrivacy({ ...privacy, hideMedNameOnLockScreen: val }).catch(() => undefined);
+            }}
             accessibilityLabel="Hide medication names on lock screen"
           />
         </View>
@@ -214,7 +239,9 @@ export const SettingsScreen: React.FC<Props> = ({
           {[5, 10, 15, 30].map((mins) => (
             <Pressable
               key={mins}
-              onPress={() => onUpdatePrivacy({ ...privacy, snoozeMinutes: mins })}
+              onPress={() => {
+                onUpdatePrivacy({ ...privacy, snoozeMinutes: mins }).catch(() => undefined);
+              }}
               accessibilityRole="button"
               style={[styles.chip, privacy.snoozeMinutes === mins && styles.chipActive]}
             >
@@ -255,7 +282,9 @@ export const SettingsScreen: React.FC<Props> = ({
               icon="log-out"
               variant="outline"
               compact
-              onPress={onGoogleSignOut}
+              onPress={() => {
+                onGoogleSignOut().catch(() => undefined);
+              }}
               style={{ marginTop: 10 }}
             />
           </View>

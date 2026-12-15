@@ -31,10 +31,20 @@ export function getEffectiveGoogleClientId(): string {
   return GOOGLE_OAUTH_CONFIG.clientId;
 }
 
+export function getAndroidReversedClientIdScheme(): string {
+  const androidClientId = GOOGLE_OAUTH_CONFIG.androidClientId;
+  const suffix = '.apps.googleusercontent.com';
+  const prefix = androidClientId.endsWith(suffix)
+    ? androidClientId.slice(0, -suffix.length)
+    : androidClientId;
+  return `com.googleusercontent.apps.${prefix}`;
+}
+
 /**
  * Returns the exact OAuth redirect URI with any trailing slash stripped.
  * - Web (port 8081): strictly "http://localhost:8081/app" (no trailing "/").
- * - Native iOS/Android APK: deep-link "pillreminder://oauthredirect".
+ * - Android: strictly "com.googleusercontent.apps.<id>:/oauth2redirect" (single slash ":/").
+ * - iOS / other native: "pillreminder://oauthredirect".
  */
 export function buildGoogleRedirectUri(): string {
   if (Platform.OS === 'web') {
@@ -44,7 +54,11 @@ export function buildGoogleRedirectUri(): string {
         : 'http://localhost:8081';
     return `${rawOrigin.replace(/\/+$/, '')}/app`;
   }
+  if (Platform.OS === 'android') {
+    return `${getAndroidReversedClientIdScheme()}:/oauth2redirect`;
+  }
   return AuthSession.makeRedirectUri({
+    native: 'pillreminder://oauthredirect',
     scheme: 'pillreminder',
     path: 'oauthredirect',
   }).replace(/\/+$/, '');

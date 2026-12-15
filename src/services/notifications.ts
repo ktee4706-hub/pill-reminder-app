@@ -122,7 +122,11 @@ export async function rescheduleAllDoseNotifications(
 ): Promise<number> {
   if (Platform.OS === 'web') return 0;
 
-  await Notifications.cancelAllScheduledNotificationsAsync();
+  try {
+    await Notifications.cancelAllScheduledNotificationsAsync();
+  } catch {
+    return 0;
+  }
 
   const nowMs = now.getTime();
   const upcoming = doses
@@ -145,65 +149,75 @@ export async function rescheduleAllDoseNotifications(
       ? 'Tap to view your scheduled dose and mark Taken or Snooze.'
       : `Dosage: ${dose.dosage}${dose.patientLabel ? ` (${dose.patientLabel})` : ''} • Tap Taken, Snooze, or Skip.`;
 
-    await Notifications.scheduleNotificationAsync({
-      content: {
-        title,
-        body,
-        sound: 'default',
-        priority: Notifications.AndroidNotificationPriority.MAX,
-        categoryIdentifier: PILL_ALARM_CATEGORY_ID,
-        sticky: Platform.OS === 'android',
-        interruptionLevel: 'timeSensitive',
-        data: {
-          doseId: dose.id,
-          medicationId: dose.medicationId,
+    try {
+      await Notifications.scheduleNotificationAsync({
+        content: {
+          title,
+          body,
+          sound: 'default',
+          priority: Notifications.AndroidNotificationPriority.MAX,
+          categoryIdentifier: PILL_ALARM_CATEGORY_ID,
+          sticky: Platform.OS === 'android',
+          interruptionLevel: 'timeSensitive',
+          data: {
+            doseId: dose.id,
+            medicationId: dose.medicationId,
+          },
         },
-      },
-      trigger: {
-        type: Notifications.SchedulableTriggerInputTypes.DATE,
-        date: new Date(fireAtMs),
-        channelId: Platform.OS === 'android' ? PILL_ALARM_CHANNEL_ID : undefined,
-      },
-    });
-    scheduledCount += 1;
+        trigger: {
+          type: Notifications.SchedulableTriggerInputTypes.DATE,
+          date: new Date(fireAtMs),
+          channelId: Platform.OS === 'android' ? PILL_ALARM_CHANNEL_ID : undefined,
+        },
+      });
+      scheduledCount += 1;
+    } catch {
+      // Do not fail medication save or dose logging if OS notification permission is denied
+    }
   }
 
   return scheduledCount;
 }
 
-export async function scheduleTestAlarmNotification(privacy: PrivacySettings): Promise<void> {
+/**
+ * Schedules a local OS notification for the 3-second test alarm and returns its identifier
+ * so the shared alarm controller can cancel it if the user stops or closes early.
+ */
+export async function scheduleTestAlarmNotification(
+  privacy: PrivacySettings
+): Promise<string | null> {
   if (Platform.OS === 'web') {
-    if (typeof globalThis.Notification !== 'undefined' && globalThis.Notification.permission === 'granted') {
-      setTimeout(() => {
-        new globalThis.Notification(
-          privacy.hideMedNameOnLockScreen
-            ? 'Pill Reminder Test Alarm'
-            : 'Test Alarm: Vitamin D (1000 IU)',
-          { body: 'Your medication reminder alert is working.' }
-        );
-      }, 3000);
-    }
-    return;
+    return null;
   }
 
-  await Notifications.scheduleNotificationAsync({
-    content: {
-      title: privacy.hideMedNameOnLockScreen
-        ? 'Pill Reminder Test Alarm'
-        : 'Test Alarm: Vitamin D (1000 IU)',
-      body: 'Your loud medication alarm is working properly.',
-      sound: 'default',
-      priority: Notifications.AndroidNotificationPriority.MAX,
-      categoryIdentifier: PILL_ALARM_CATEGORY_ID,
-      interruptionLevel: 'timeSensitive',
-      data: { isTest: true },
-    },
-    trigger: {
-      type: Notifications.SchedulableTriggerInputTypes.TIME_INTERVAL,
-      seconds: 3,
-      channelId: Platform.OS === 'android' ? PILL_ALARM_CHANNEL_ID : undefined,
-    },
-  });
+  try {
+    const id = await Notifications.scheduleNotificationAsync({
+      content: {
+        title: privacy.hideMedNameOnLockScreen
+          ? 'Pill Reminder Test Alarm'
+          : 'Test Alarm: Vitamin D3 (1000 IU)',
+        body: 'Your loud medication alarm is working properly.',
+        sound: 'default',
+        priority: Notifications.AndroidNotificationPriority.MAX,
+        categoryIdentifier: PILL_ALARM_CATEGORY_ID,
+        interruptionLevel: 'timeSensitive',
+        data: { isTest: true },
+      },
+      trigger: {
+        type: Notifications.SchedulableTriggerInputTypes.TIME_INTERVAL,
+        seconds: 3,
+        channelId: Platform.OS === 'android' ? PILL_ALARM_CHANNEL_ID : undefined,
+      },
+    });
+    return id;
+  } catch {
+    return null;
+  }
+}
+
+export async function cancelScheduledNotificationById(id: string | null): Promise<void> {
+  if (Platform.OS === 'web' || !id) return;
+  await Notifications.cancelScheduledNotificationAsync(id).catch(() => undefined);
 }
 
 export async function openDeviceNotificationSettings(): Promise<void> {
@@ -223,7 +237,7 @@ export async function openDeviceNotificationSettings(): Promise<void> {
       // Fallback to generic app settings
     }
   }
-  await Linking.openSettings();
+  await Linking.openSettings().catch(() => undefined);
 }
 
 export async function openAndroidDndAccessSettings(): Promise<void> {
@@ -238,7 +252,7 @@ export async function openAndroidDndAccessSettings(): Promise<void> {
       // Fallback to general settings
     }
   }
-  await Linking.openSettings();
+  await Linking.openSettings().catch(() => undefined);
 }
 
 export async function openAndroidExactAlarmSettings(): Promise<void> {
@@ -246,12 +260,13 @@ export async function openAndroidExactAlarmSettings(): Promise<void> {
   if (Platform.OS === 'android') {
     try {
       await IntentLauncher.startActivityAsync(
-        'android.settings.REQUEST_SCHEDULE_EXACT_ALARM'
+        'android.settings.REQUEST_SCHEDULE_EXACT_ALARM',
+        { data: 'package:com.pillreminder.app' }
       );
       return;
     } catch {
       // Fallback to general settings
     }
   }
-  await Linking.openSettings();
+  await Linking.openSettings().catch(() => undefined);
 }

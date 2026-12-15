@@ -22,6 +22,8 @@ import { MedicationsScreen } from './src/screens/MedicationsScreen';
 import { SettingsScreen } from './src/screens/SettingsScreen';
 import { TodayScreen } from './src/screens/TodayScreen';
 import {
+  scheduleAlarmCountdown,
+  setScheduledTestNotificationId,
   startAlarmSound,
   stopAlarmSound,
   unlockWebAlarmAudio,
@@ -36,6 +38,11 @@ import {
   GOOGLE_DISCOVERY,
   startWebGoogleRedirectSignIn,
 } from './src/services/googleAuth';
+import {
+  configureNativeGoogleSignIn,
+  signInWithNativeGoogle,
+  signOutNativeGoogle,
+} from './src/services/nativeGoogleSignIn';
 import {
   configureNotificationForegroundHandler,
   initializeNotificationChannelAndCategories,
@@ -73,7 +80,6 @@ function PillReminderContent() {
   const { showAlert } = useDialog();
   const dbRef = useRef<EncryptedPillDatabase | null>(null);
   const triggeredAlarmKeysRef = useRef<Set<string>>(new Set());
-  const testTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const [loading, setLoading] = useState(true);
   const [activeTab, setActiveTab] = useState<TabId>('today');
@@ -89,21 +95,25 @@ function PillReminderContent() {
   const [activeAlarm, setActiveAlarm] = useState<ActiveAlarmPayload | null>(null);
   const [testAlarmCountdown, setTestAlarmCountdown] = useState(false);
 
+  const effectiveClientId = getEffectiveGoogleClientId();
   const redirectUri = buildGoogleRedirectUri();
-  const useBackendCodeFlow =
-    Boolean(GOOGLE_OAUTH_CONFIG.oauthBackendUrl) || Platform.OS !== 'web';
+  // Browser AuthSession hook is only used on iOS; Android uses native GoogleSignin and Web uses redirect flow.
   const [request, response, promptAsync] = AuthSession.useAuthRequest(
     {
-      clientId: getEffectiveGoogleClientId(),
+      clientId: effectiveClientId,
       scopes: GOOGLE_OAUTH_CONFIG.scopes,
       redirectUri,
-      responseType: useBackendCodeFlow
-        ? AuthSession.ResponseType.Code
-        : AuthSession.ResponseType.Token,
-      usePKCE: useBackendCodeFlow,
+      responseType: AuthSession.ResponseType.Code,
+      usePKCE: true,
     },
     GOOGLE_DISCOVERY
   );
+
+  useEffect(() => {
+    if (Platform.OS === 'android') {
+      configureNativeGoogleSignIn();
+    }
+  }, []);
 
   const triggerDoseAlarm = useCallback(
     (dose: DoseEvent, currentPrivacy: PrivacySettings) => {
@@ -251,8 +261,7 @@ function PillReminderContent() {
         window.removeEventListener('pointerdown', handleWebUnlock);
         window.removeEventListener('keydown', handleWebUnlock);
       }
-      if (testTimerRef.current) clearTimeout(testTimerRef.current);
-      stopAlarmSound();
+      void stopAlarmSound();
     };
   }, [refreshState]);
 
@@ -315,24 +324,35 @@ function PillReminderContent() {
   }, [response, request?.codeVerifier, redirectUri, showAlert]);
 
   const handleStopAlarm = useCallback(() => {
-    stopAlarmSound();
+    setTestAlarmCountdown(false);
     setActiveAlarm(null);
+    void stopAlarmSound();
+  }, []);
+
+  const handleCancelTestAlarm = useCallback(async () => {
+    setTestAlarmCountdown(false);
+    setActiveAlarm(null);
+    await stopAlarmSound();
   }, []);
 
   const handleTaken = useCallback(
     async (doseId: string) => {
       unlockWebAlarmAudio();
-      stopAlarmSound();
       setActiveAlarm(null);
+      await stopAlarmSound();
       const db = dbRef.current;
       if (!db) return;
-      const result = await db.markDoseTakenAndDecrementRefill(doseId, new Date().toISOString());
-      await refreshState(true);
-      if (result.refillAlert) {
-        showAlert(
-          'Low Stock Refill Alert',
-          `${result.refillAlert.medicationName} only has ${result.refillAlert.remainingPills} pills left.`
-        );
+      try {
+        const result = await db.markDoseTakenAndDecrementRefill(doseId, new Date().toISOString());
+        await refreshState(true);
+        if (result.refillAlert) {
+          showAlert(
+            'Low Stock Refill Alert',
+            `${result.refillAlert.medicationName} only has ${result.refillAlert.remainingPills} pills left.`
+          );
+        }
+      } catch (err) {
+        showAlert('Error', err instanceof Error ? err.message : 'Unable to log dose as taken.');
       }
     },
     [refreshState, showAlert]
@@ -341,46 +361,52 @@ function PillReminderContent() {
   const handleSnooze = useCallback(
     async (doseId: string) => {
       unlockWebAlarmAudio();
-      stopAlarmSound();
       setActiveAlarm(null);
+      await stopAlarmSound();
       const db = dbRef.current;
       if (!db) return;
-      const currentPrivacy = await db.getPrivacySettings();
-      const snoozedUntil = new Date(
-        Date.now() + currentPrivacy.snoozeMinutes * 60_000
-      ).toISOString();
-      await db.snoozeDose(doseId, snoozedUntil);
-      await refreshState(true);
+      try {
+        const currentPrivacy = await db.getPrivacySettings();
+        const snoozedUntil = new Date(
+          Date.now() + currentPrivacy.snoozeMinutes * 60_000
+        ).toISOString();
+        await db.snoozeDose(doseId, snoozedUntil);
+        await refreshState(true);
+      } catch (err) {
+        showAlert('Error', err instanceof Error ? err.message : 'Unable to snooze dose.');
+      }
     },
-    [refreshState]
+    [refreshState, showAlert]
   );
 
   const handleSkip = useCallback(
     async (doseId: string) => {
       unlockWebAlarmAudio();
-      stopAlarmSound();
       setActiveAlarm(null);
+      await stopAlarmSound();
       const db = dbRef.current;
       if (!db) return;
-      await db.markDoseSkipped(doseId, new Date().toISOString());
-      await refreshState(true);
+      try {
+        await db.markDoseSkipped(doseId, new Date().toISOString());
+        await refreshState(true);
+      } catch (err) {
+        showAlert('Error', err instanceof Error ? err.message : 'Unable to skip dose.');
+      }
     },
-    [refreshState]
+    [refreshState, showAlert]
   );
 
   const handleTriggerTestAlarm = useCallback(async () => {
     unlockWebAlarmAudio();
-    if (testTimerRef.current) {
-      clearTimeout(testTimerRef.current);
-      testTimerRef.current = null;
-    }
+    await stopAlarmSound();
     setTestAlarmCountdown(true);
-    await scheduleTestAlarmNotification(privacy);
 
-    testTimerRef.current = setTimeout(() => {
-      testTimerRef.current = null;
+    const notifId = await scheduleTestAlarmNotification(privacy);
+    setScheduledTestNotificationId(notifId);
+
+    scheduleAlarmCountdown(3000, () => {
       setTestAlarmCountdown(false);
-      startAlarmSound();
+      void startAlarmSound();
       setActiveAlarm({
         isTest: true,
         title: privacy.hideMedNameOnLockScreen
@@ -388,24 +414,21 @@ function PillReminderContent() {
           : 'Vitamin D3 (1000 IU)',
         subtitle: 'Your loud medication alarm is ringing. Tap Stop Alarm or Snooze to silence.',
       });
-    }, 3000);
+    });
   }, [privacy]);
 
   const handleSnoozeTestAlarm = useCallback(() => {
-    stopAlarmSound();
+    setTestAlarmCountdown(false);
     setActiveAlarm(null);
-    if (testTimerRef.current) {
-      clearTimeout(testTimerRef.current);
-      testTimerRef.current = null;
-    }
+    void stopAlarmSound();
+
     const snoozeMs = privacy.snoozeMinutes * 60_000;
     showAlert(
       'Test Alarm Snoozed',
       `Silenced for ${privacy.snoozeMinutes} minute(s) (in-app test timer).`
     );
-    testTimerRef.current = setTimeout(() => {
-      testTimerRef.current = null;
-      startAlarmSound();
+    scheduleAlarmCountdown(snoozeMs, () => {
+      void startAlarmSound();
       setActiveAlarm({
         isTest: true,
         title: privacy.hideMedNameOnLockScreen
@@ -413,8 +436,8 @@ function PillReminderContent() {
           : 'Vitamin D3 (1000 IU)',
         subtitle: 'Snoozed test alarm is ringing again.',
       });
-    }, snoozeMs);
-  }, [privacy]);
+    });
+  }, [privacy, showAlert]);
 
   // Listen to foreground notifications & interactive actions (Taken / Snooze / Skip) on native mobile
   useEffect(() => {
@@ -425,7 +448,6 @@ function PillReminderContent() {
         | { doseId?: string; isTest?: boolean }
         | undefined;
       if (data?.isTest) {
-        startAlarmSound();
         return;
       }
       if (data?.doseId) {
@@ -466,8 +488,8 @@ function PillReminderContent() {
 
   const handleDeleteMedication = async (medId: string) => {
     if (activeAlarm?.dose?.medicationId === medId) {
-      stopAlarmSound();
       setActiveAlarm(null);
+      await stopAlarmSound();
     }
     const db = dbRef.current;
     if (!db) return;
@@ -478,20 +500,28 @@ function PillReminderContent() {
   const handleQuickRefill = async (medId: string, amount = 30) => {
     const db = dbRef.current;
     if (!db) return;
-    const updated = await db.addRefillPills(medId, amount, new Date().toISOString());
-    await refreshState(false);
-    showAlert('Refill Recorded', `${updated.name} now has ${updated.totalPills} pills.`);
+    try {
+      const updated = await db.addRefillPills(medId, amount, new Date().toISOString());
+      await refreshState(false);
+      showAlert('Refill Recorded', `${updated.name} now has ${updated.totalPills} pills.`);
+    } catch (err) {
+      showAlert('Refill Error', err instanceof Error ? err.message : 'Unable to record refill.');
+    }
   };
 
   const handleUpdatePrivacy = async (next: PrivacySettings) => {
     const db = dbRef.current;
     if (!db) return;
-    await db.savePrivacySettings(next);
-    setPrivacy(next);
-    await rescheduleAllDoseNotifications(doses, next);
+    try {
+      await db.savePrivacySettings(next);
+      setPrivacy(next);
+      await rescheduleAllDoseNotifications(doses, next);
+    } catch (err) {
+      showAlert('Settings Error', err instanceof Error ? err.message : 'Unable to save settings.');
+    }
   };
 
-  const handleGoogleSignIn = useCallback(() => {
+  const handleGoogleSignIn = useCallback(async () => {
     if (Platform.OS === 'web') {
       setAuthLoading(true);
       startWebGoogleRedirectSignIn({
@@ -505,10 +535,38 @@ function PillReminderContent() {
       });
       return;
     }
+
+    if (Platform.OS === 'android') {
+      setAuthLoading(true);
+      try {
+        const profile = await signInWithNativeGoogle();
+        if (profile) {
+          if (dbRef.current) {
+            await dbRef.current.saveGoogleAuthProfile(profile);
+          }
+          setGoogleUser(profile);
+          showAlert('Signed In', `Connected Google account: ${profile.email}`);
+        }
+      } catch (err) {
+        showAlert(
+          'Google Sign-In Failed',
+          err instanceof Error
+            ? err.message
+            : 'Could not complete native Google Sign-In. Offline reminders remain active.'
+        );
+      } finally {
+        setAuthLoading(false);
+      }
+      return;
+    }
+
     promptAsync();
   }, [promptAsync, showAlert]);
 
   const handleGoogleSignOut = async () => {
+    if (Platform.OS === 'android') {
+      await signOutNativeGoogle();
+    }
     const db = dbRef.current;
     if (!db) return;
     await db.saveGoogleAuthProfile(null);
@@ -562,10 +620,18 @@ function PillReminderContent() {
               doses={doses}
               refillAlerts={refillAlerts}
               snoozeMinutes={privacy.snoozeMinutes}
-              onTaken={handleTaken}
-              onSnooze={handleSnooze}
-              onSkip={handleSkip}
-              onQuickRefill={(id) => handleQuickRefill(id, 30)}
+              onTaken={(id) => {
+                handleTaken(id).catch(() => undefined);
+              }}
+              onSnooze={(id) => {
+                handleSnooze(id).catch(() => undefined);
+              }}
+              onSkip={(id) => {
+                handleSkip(id).catch(() => undefined);
+              }}
+              onQuickRefill={(id) => {
+                handleQuickRefill(id, 30).catch(() => undefined);
+              }}
               onNavigateAddMedication={() => {
                 setOpenAddMedModal(true);
                 setActiveTab('meds');
@@ -590,12 +656,15 @@ function PillReminderContent() {
             <SettingsScreen
               privacy={privacy}
               googleUser={googleUser}
-              authReady={Platform.OS === 'web' ? true : Boolean(request)}
+              authReady={Platform.OS === 'web' || Platform.OS === 'android' ? true : Boolean(request)}
               authLoading={authLoading}
               testAlarmCountdown={testAlarmCountdown}
               onUpdatePrivacy={handleUpdatePrivacy}
               onTriggerTestAlarm={handleTriggerTestAlarm}
-              onGoogleSignIn={handleGoogleSignIn}
+              onCancelTestAlarm={handleCancelTestAlarm}
+              onGoogleSignIn={() => {
+                void handleGoogleSignIn();
+              }}
               onGoogleSignOut={handleGoogleSignOut}
             />
           )}

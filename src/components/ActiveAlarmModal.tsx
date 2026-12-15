@@ -1,6 +1,6 @@
 import { Ionicons } from '@expo/vector-icons';
 import React from 'react';
-import { Modal, StyleSheet, Text, View } from 'react-native';
+import { Modal, Pressable, StyleSheet, Text, View } from 'react-native';
 import { Colors, Spacing, Typography } from '../theme/accessibility';
 import { DoseEvent } from '../types/models';
 import { AccessibleButton } from './AccessibleButton';
@@ -33,6 +33,15 @@ export const ActiveAlarmModal: React.FC<Props> = ({
     <Modal visible animationType="fade" transparent onRequestClose={onStop}>
       <View style={styles.backdrop}>
         <View style={styles.card} accessible accessibilityRole="alert">
+          <Pressable
+            onPress={onStop}
+            accessibilityRole="button"
+            accessibilityLabel="Close alarm"
+            style={styles.closeBtn}
+          >
+            <Ionicons name="close" size={28} color={Colors.textPrimary} />
+          </Pressable>
+
           <View style={styles.iconCircle}>
             <Ionicons name="alarm" size={54} color={Colors.textOnDark} />
           </View>
@@ -94,6 +103,17 @@ const styles = StyleSheet.create({
     borderColor: Colors.danger,
     padding: Spacing.lg,
     alignItems: 'center',
+    position: 'relative',
+  },
+  closeBtn: {
+    position: 'absolute',
+    top: 10,
+    right: 10,
+    minWidth: Spacing.touchTargetMin,
+    minHeight: Spacing.touchTargetMin,
+    alignItems: 'center',
+    justifyContent: 'center',
+    zIndex: 2,
   },
   iconCircle: {
     width: 88,
