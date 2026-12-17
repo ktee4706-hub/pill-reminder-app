@@ -53,8 +53,11 @@ import {
   scheduleTestAlarmNotification,
 } from './src/services/notifications';
 import {
+  CloudSyncState,
+  getCloudSyncState,
   signInSupabaseWithGoogleIdToken,
   signOutSupabase,
+  subscribeCloudSyncState,
   syncAllWithSupabase,
   syncDoseLogUpsert,
   syncMedicationDelete,
@@ -98,6 +101,7 @@ function PillReminderContent() {
   const [refillAlerts, setRefillAlerts] = useState<RefillAlert[]>([]);
   const [privacy, setPrivacy] = useState<PrivacySettings>(DEFAULT_PRIVACY_SETTINGS);
   const [googleUser, setGoogleUser] = useState<GoogleAuthProfile | null>(null);
+  const [cloudSync, setCloudSync] = useState<CloudSyncState>(() => getCloudSyncState());
   const [authLoading, setAuthLoading] = useState(false);
 
   const [activeAlarm, setActiveAlarm] = useState<ActiveAlarmPayload | null>(null);
@@ -180,6 +184,8 @@ function PillReminderContent() {
         for (const missedDose of sync.newlyMissedDoses) {
           void syncDoseLogUpsert(missedDose);
         }
+      } else if (getCloudSyncState().pendingRetry) {
+        void syncAllWithSupabase(db);
       }
 
       checkDueAlarmsNow(sync.doses, currentPrivacy);
@@ -192,6 +198,7 @@ function PillReminderContent() {
   );
 
   useEffect(() => {
+    const unsubscribeSync = subscribeCloudSyncState(setCloudSync);
     let mounted = true;
     async function bootstrap() {
       try {
@@ -214,13 +221,23 @@ function PillReminderContent() {
                   })
                 : null;
               if (profile) {
+                let supaError: string | null = null;
                 if (webCallback.idToken) {
-                  await signInSupabaseWithGoogleIdToken(webCallback.idToken, webCallback.nonce);
+                  const authRes = await signInSupabaseWithGoogleIdToken(
+                    webCallback.idToken,
+                    webCallback.nonce
+                  );
+                  if (!authRes.ok) supaError = authRes.error;
                 }
                 await db.saveGoogleAuthProfile(profile);
                 if (mounted) {
                   setGoogleUser(profile);
-                  showAlert('Signed In', `Connected Google account: ${profile.email}`);
+                  showAlert(
+                    'Signed In',
+                    supaError
+                      ? `Connected locally as ${profile.email}, but cloud sync could not start: ${supaError}`
+                      : `Connected Google account: ${profile.email}`
+                  );
                 }
               }
             } catch (authErr) {
@@ -257,7 +274,14 @@ function PillReminderContent() {
 
     const appStateSub = AppState.addEventListener('change', (nextState) => {
       if (nextState === 'active') {
-        refreshState(true).catch(() => undefined);
+        const db = dbRef.current;
+        if (db && getCloudSyncState().pendingRetry) {
+          syncAllWithSupabase(db)
+            .then(() => refreshState(true))
+            .catch(() => undefined);
+        } else {
+          refreshState(true).catch(() => undefined);
+        }
       }
     });
 
@@ -273,6 +297,7 @@ function PillReminderContent() {
 
     return () => {
       mounted = false;
+      unsubscribeSync();
       appStateSub.remove();
       clearInterval(intervalId);
       if (Platform.OS === 'web' && typeof window !== 'undefined') {
@@ -569,16 +594,25 @@ function PillReminderContent() {
       try {
         const profile = await signInWithNativeGoogle();
         if (profile) {
-          if (profile.idToken) {
-            await signInSupabaseWithGoogleIdToken(profile.idToken);
-          }
+          const authRes = await signInSupabaseWithGoogleIdToken(profile.idToken);
+          let syncNotice: string | null = authRes.error;
           if (dbRef.current) {
             await dbRef.current.saveGoogleAuthProfile(profile);
-            await syncAllWithSupabase(dbRef.current);
+            if (authRes.ok) {
+              const syncRes = await syncAllWithSupabase(dbRef.current);
+              if (!syncRes.synced && syncRes.error) {
+                syncNotice = syncRes.error;
+              }
+            }
           }
           setGoogleUser(profile);
           await refreshState(true);
-          showAlert('Signed In', `Connected Google account: ${profile.email}`);
+          showAlert(
+            'Signed In',
+            syncNotice
+              ? `Connected locally as ${profile.email}, but cloud sync failed: ${syncNotice}`
+              : `Connected Google account: ${profile.email}`
+          );
         }
       } catch (err) {
         showAlert(
@@ -607,6 +641,24 @@ function PillReminderContent() {
     setGoogleUser(null);
   };
 
+  const handleSyncNow = async () => {
+    const db = dbRef.current;
+    if (!db) return;
+    const res = await syncAllWithSupabase(db);
+    await refreshState(false);
+    if (res.synced) {
+      showAlert(
+        'Cloud Sync Complete',
+        `Synced ${res.medicationsCount} medication(s) and ${res.doseLogsCount} dose log(s) with Supabase.`
+      );
+    } else {
+      showAlert(
+        'Cloud Sync Unavailable',
+        res.error || 'Sign in with Google and check your internet connection to sync.'
+      );
+    }
+  };
+
   if (loading) {
     return (
       <SafeAreaView style={styles.loadingScreen}>
@@ -621,7 +673,7 @@ function PillReminderContent() {
   return (
     <SafeAreaView style={styles.root} edges={['top', 'bottom']}>
         <StatusBar style="dark" />
-        <OfflineStatusBanner googleUser={googleUser} />
+        <OfflineStatusBanner googleUser={googleUser} cloudSync={cloudSync} />
 
         <ActiveAlarmModal
           alarm={activeAlarm}
@@ -690,6 +742,7 @@ function PillReminderContent() {
             <SettingsScreen
               privacy={privacy}
               googleUser={googleUser}
+              cloudSync={cloudSync}
               authReady={Platform.OS === 'web' || Platform.OS === 'android' ? true : Boolean(request)}
               authLoading={authLoading}
               testAlarmCountdown={testAlarmCountdown}
@@ -700,6 +753,7 @@ function PillReminderContent() {
                 void handleGoogleSignIn();
               }}
               onGoogleSignOut={handleGoogleSignOut}
+              onSyncNow={handleSyncNow}
             />
           )}
         </View>

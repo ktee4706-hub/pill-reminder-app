@@ -1,14 +1,29 @@
 import { Ionicons } from '@expo/vector-icons';
 import React from 'react';
 import { StyleSheet, Text, View } from 'react-native';
+import { CloudSyncState } from '../services/supabaseSync';
 import { Colors, Spacing, Typography } from '../theme/accessibility';
 import { GoogleAuthProfile } from '../types/models';
 
 interface Props {
   googleUser: GoogleAuthProfile | null;
+  cloudSync?: CloudSyncState;
 }
 
-export const OfflineStatusBanner: React.FC<Props> = ({ googleUser }) => {
+export const OfflineStatusBanner: React.FC<Props> = ({ googleUser, cloudSync }) => {
+  let syncSummary = '';
+  if (cloudSync) {
+    if (cloudSync.status === 'synced') {
+      syncSummary = ' • Cloud Synced';
+    } else if (cloudSync.status === 'syncing') {
+      syncSummary = ' • Syncing...';
+    } else if (cloudSync.status === 'error') {
+      syncSummary = ' • Cloud Sync Issue (see Alerts)';
+    } else if (cloudSync.status === 'unconfigured') {
+      syncSummary = ' • Cloud Sync Not Configured';
+    }
+  }
+
   return (
     <View
       style={styles.banner}
@@ -24,7 +39,8 @@ export const OfflineStatusBanner: React.FC<Props> = ({ googleUser }) => {
           </Text>
           <Text style={styles.subtitle} allowFontScaling>
             Alarms, dose logs & refills work without internet
-            {googleUser ? ` • Signed in: ${googleUser.email}` : ''}
+            {googleUser ? ` • ${googleUser.email}` : ''}
+            {syncSummary}
           </Text>
         </View>
       </View>

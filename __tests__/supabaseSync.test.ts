@@ -65,10 +65,19 @@ describe('Supabase configuration, RLS sync, and env hygiene', () => {
       };
     });
 
-    const signInWithIdTokenMock = jest.fn(async () => ({ error: null }));
+    const signInWithIdTokenMock = jest.fn(async () => ({
+      data: { user: { id: 'user_uuid_1' }, session: null },
+      error: null,
+    }));
 
     jest.doMock('../src/lib/supabase', () => ({
       isSupabaseConfigured: true,
+      getSupabaseConfigDiagnostics: () => ({
+        configured: true,
+        missingVars: [],
+        hasUrl: true,
+        hasKey: true,
+      }),
       supabase: {
         auth: {
           getSession: async () => ({ data: { session: { user: { id: 'user_uuid_1' } } }, error: null }),
@@ -83,7 +92,7 @@ describe('Supabase configuration, RLS sync, and env hygiene', () => {
     const sync = require('../src/services/supabaseSync');
 
     const linked = await sync.signInSupabaseWithGoogleIdToken('google_id_token_xyz');
-    expect(linked).toBe(true);
+    expect(linked).toEqual({ ok: true, userId: 'user_uuid_1', error: null });
     expect(signInWithIdTokenMock).toHaveBeenCalledWith({
       provider: 'google',
       token: 'google_id_token_xyz',
@@ -140,9 +149,15 @@ describe('Supabase configuration, RLS sync, and env hygiene', () => {
     expect(deleteMedEq2Mock).toHaveBeenCalledTimes(1);
   });
 
-  it('merges remote Supabase rows into encrypted local SQLite and stays offline-safe when unauthenticated', async () => {
+  it('surfaces unconfigured env vars and RLS errors cleanly while keeping local SQLite intact', async () => {
     jest.doMock('../src/lib/supabase', () => ({
       isSupabaseConfigured: false,
+      getSupabaseConfigDiagnostics: () => ({
+        configured: false,
+        missingVars: ['EXPO_PUBLIC_SUPABASE_URL', 'EXPO_PUBLIC_SUPABASE_KEY'],
+        hasUrl: false,
+        hasKey: false,
+      }),
       supabase: null,
     }));
 
@@ -152,6 +167,65 @@ describe('Supabase configuration, RLS sync, and env hygiene', () => {
     const db = await EncryptedPillDatabase.openWithAdapter(adapter, generateHexKey());
 
     const res = await offlineSync.syncAllWithSupabase(db);
-    expect(res).toEqual({ synced: false, medicationsCount: 0, doseLogsCount: 0 });
+    expect(res.synced).toBe(false);
+    expect(res.error).toContain('EXPO_PUBLIC_SUPABASE_URL');
+    expect(offlineSync.getCloudSyncState().status).toBe('unconfigured');
+
+    jest.resetModules();
+
+    jest.doMock('../src/lib/supabase', () => ({
+      isSupabaseConfigured: true,
+      getSupabaseConfigDiagnostics: () => ({
+        configured: true,
+        missingVars: [],
+        hasUrl: true,
+        hasKey: true,
+      }),
+      supabase: {
+        auth: {
+          getSession: async () => ({
+            data: { session: { user: { id: 'user_uuid_rls' } } },
+            error: null,
+          }),
+          signInWithIdToken: async () => ({
+            data: { user: null, session: null },
+            error: { message: 'Unacceptable audience in id_token' },
+          }),
+        },
+        from: () => ({
+          upsert: async () => ({
+            error: {
+              code: '42501',
+              message: 'new row violates row-level security policy for table "medications"',
+            },
+          }),
+        }),
+      },
+    }));
+
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const rlsSync = require('../src/services/supabaseSync');
+    const authRes = await rlsSync.signInSupabaseWithGoogleIdToken('bad_token');
+    expect(authRes.ok).toBe(false);
+    expect(authRes.error).toContain('Unacceptable audience in id_token');
+
+    const ok = await rlsSync.syncMedicationUpsert({
+      id: 'med_rls',
+      name: 'Aspirin',
+      dosage: '81 mg',
+      schedule: { type: 'daily', timesOfDay: ['08:00'] },
+      totalPills: 30,
+      pillsPerDose: 1,
+      lowStockThreshold: 5,
+      doseWindowMinutes: 60,
+      isActive: true,
+      createdAt: '2026-12-17T08:00:00.000Z',
+      updatedAt: '2026-12-17T08:00:00.000Z',
+    });
+    expect(ok).toBe(false);
+    const state = rlsSync.getCloudSyncState();
+    expect(state.status).toBe('error');
+    expect(state.pendingRetry).toBe(true);
+    expect(state.lastError).toContain('row-level security policy');
   });
 });

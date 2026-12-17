@@ -12,6 +12,7 @@ import {
 import { AccessibleButton } from '../components/AccessibleButton';
 import { useDialog } from '../context/DialogContext';
 import { unlockWebAlarmAudio } from '../services/alarmAudio';
+import { CloudSyncState } from '../services/supabaseSync';
 import {
   openAndroidDndAccessSettings,
   openAndroidExactAlarmSettings,
@@ -24,6 +25,7 @@ import { GoogleAuthProfile, PrivacySettings } from '../types/models';
 interface Props {
   privacy: PrivacySettings;
   googleUser: GoogleAuthProfile | null;
+  cloudSync?: CloudSyncState;
   authReady: boolean;
   authLoading: boolean;
   testAlarmCountdown: boolean;
@@ -32,11 +34,13 @@ interface Props {
   onCancelTestAlarm: () => Promise<void>;
   onGoogleSignIn: () => void;
   onGoogleSignOut: () => Promise<void>;
+  onSyncNow?: () => Promise<void>;
 }
 
 export const SettingsScreen: React.FC<Props> = ({
   privacy,
   googleUser,
+  cloudSync,
   authReady,
   authLoading,
   testAlarmCountdown,
@@ -45,6 +49,7 @@ export const SettingsScreen: React.FC<Props> = ({
   onCancelTestAlarm,
   onGoogleSignIn,
   onGoogleSignOut,
+  onSyncNow,
 }) => {
   const { showAlert } = useDialog();
 
@@ -297,6 +302,53 @@ export const SettingsScreen: React.FC<Props> = ({
             onPress={onGoogleSignIn}
           />
         )}
+
+        {cloudSync ? (
+          <View
+            style={[
+              styles.syncBox,
+              cloudSync.status === 'error' || cloudSync.status === 'unconfigured'
+                ? styles.syncBoxError
+                : null,
+            ]}
+          >
+            <Text style={styles.syncTitle} allowFontScaling>
+              Cloud Sync Status:{' '}
+              {cloudSync.status === 'synced'
+                ? 'Synced'
+                : cloudSync.status === 'syncing'
+                ? 'Syncing...'
+                : cloudSync.status === 'unconfigured'
+                ? 'Not Configured in Build'
+                : cloudSync.status === 'unauthenticated'
+                ? 'Sign In Required for Cloud Sync'
+                : 'Sync Error'}
+            </Text>
+            {cloudSync.lastSyncedAt ? (
+              <Text style={styles.syncMeta} allowFontScaling>
+                Last synced: {new Date(cloudSync.lastSyncedAt).toLocaleString()}
+              </Text>
+            ) : null}
+            {cloudSync.lastError ? (
+              <Text style={styles.syncErrorText} allowFontScaling>
+                {cloudSync.lastError}
+              </Text>
+            ) : null}
+            {onSyncNow ? (
+              <AccessibleButton
+                label={cloudSync.status === 'syncing' ? 'Syncing...' : 'Sync Cloud Data Now'}
+                icon="cloud-upload"
+                variant="outline"
+                compact
+                disabled={cloudSync.status === 'syncing'}
+                onPress={() => {
+                  onSyncNow().catch(() => undefined);
+                }}
+                style={{ marginTop: 10 }}
+              />
+            ) : null}
+          </View>
+        ) : null}
       </View>
     </ScrollView>
   );
@@ -370,4 +422,32 @@ const styles = StyleSheet.create({
   },
   signedInName: { fontSize: Typography.bodyLarge, fontWeight: '800', color: Colors.textPrimary },
   signedInEmail: { fontSize: Typography.body, color: Colors.textSecondary, marginTop: 2 },
+  syncBox: {
+    marginTop: 14,
+    padding: Spacing.md,
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: Colors.border,
+    backgroundColor: Colors.surfaceSubtle,
+  },
+  syncBoxError: {
+    borderColor: Colors.danger,
+    backgroundColor: Colors.dangerLight,
+  },
+  syncTitle: {
+    fontSize: Typography.body,
+    fontWeight: '800',
+    color: Colors.textPrimary,
+  },
+  syncMeta: {
+    fontSize: Typography.caption,
+    color: Colors.textSecondary,
+    marginTop: 4,
+  },
+  syncErrorText: {
+    fontSize: Typography.caption,
+    fontWeight: '700',
+    color: Colors.danger,
+    marginTop: 6,
+  },
 });

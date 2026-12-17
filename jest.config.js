@@ -7,6 +7,7 @@ module.exports = {
     '^@/(.*)$': '<rootDir>/src/$1',
     '^expo-sqlite$': '<rootDir>/__tests__/__mocks__/expo-sqlite.ts',
     '^expo-secure-store$': '<rootDir>/__tests__/__mocks__/expo-secure-store.ts',
+    '^expo-constants$': '<rootDir>/__tests__/__mocks__/expo-constants.ts',
     '\\.(wav|mp3|png|jpg|jpeg|ttf)$': '<rootDir>/__tests__/__mocks__/fileMock.ts',
   },
   transform: {

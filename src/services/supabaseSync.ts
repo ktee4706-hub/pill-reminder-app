@@ -1,6 +1,6 @@
-import { supabase } from '../lib/supabase';
+import { getSupabaseConfigDiagnostics, isSupabaseConfigured, supabase } from '../lib/supabase';
 import { EncryptedPillDatabase } from '../storage/database';
-import { DoseEvent, Medication, ScheduleRule } from '../types/models';
+import { DoseEvent, GoogleAuthProfile, Medication, ScheduleRule } from '../types/models';
 
 export interface SupabaseMedicationRow {
   id: string;
@@ -31,6 +31,70 @@ export interface SupabaseDoseLogRow {
   snoozed_until: string | null;
   acted_at: string | null;
   notes: string | null;
+}
+
+export type CloudSyncStatus =
+  | 'unconfigured'
+  | 'unauthenticated'
+  | 'syncing'
+  | 'synced'
+  | 'error';
+
+export interface CloudSyncState {
+  status: CloudSyncStatus;
+  userId: string | null;
+  lastSyncedAt: string | null;
+  lastError: string | null;
+  pendingRetry: boolean;
+}
+
+function buildInitialCloudSyncState(): CloudSyncState {
+  const diag = getSupabaseConfigDiagnostics();
+  if (!diag.configured) {
+    return {
+      status: 'unconfigured',
+      userId: null,
+      lastSyncedAt: null,
+      lastError: `Missing ${diag.missingVars.join(' and ')} in app build environment.`,
+      pendingRetry: false,
+    };
+  }
+  return {
+    status: 'unauthenticated',
+    userId: null,
+    lastSyncedAt: null,
+    lastError: null,
+    pendingRetry: false,
+  };
+}
+
+let cloudSyncState: CloudSyncState = buildInitialCloudSyncState();
+const listeners = new Set<(state: CloudSyncState) => void>();
+
+function updateCloudSyncState(patch: Partial<CloudSyncState>): void {
+  cloudSyncState = { ...cloudSyncState, ...patch };
+  for (const listener of listeners) {
+    listener(cloudSyncState);
+  }
+}
+
+export function getCloudSyncState(): CloudSyncState {
+  return cloudSyncState;
+}
+
+export function subscribeCloudSyncState(
+  listener: (state: CloudSyncState) => void
+): () => void {
+  listeners.add(listener);
+  listener(cloudSyncState);
+  return () => {
+    listeners.delete(listener);
+  };
+}
+
+export function resetCloudSyncStateForTest(): void {
+  cloudSyncState = buildInitialCloudSyncState();
+  listeners.clear();
 }
 
 export function toMedicationRow(med: Medication, userId: string): SupabaseMedicationRow {
@@ -102,12 +166,42 @@ export function fromDoseLogRow(row: SupabaseDoseLogRow): DoseEvent {
 }
 
 async function getAuthenticatedUserId(): Promise<string | null> {
-  if (!supabase) return null;
+  if (!isSupabaseConfigured || !supabase) {
+    const diag = getSupabaseConfigDiagnostics();
+    updateCloudSyncState({
+      status: 'unconfigured',
+      userId: null,
+      lastError: `Missing ${diag.missingVars.join(' and ')} in app build environment.`,
+    });
+    return null;
+  }
+
   try {
     const { data, error } = await supabase.auth.getSession();
-    if (error || !data.session?.user?.id) return null;
-    return data.session.user.id;
-  } catch {
+    if (error) {
+      updateCloudSyncState({
+        status: 'error',
+        userId: null,
+        lastError: `Supabase session check failed: ${error.message}`,
+      });
+      return null;
+    }
+    const uid = data.session?.user?.id ?? null;
+    if (!uid) {
+      updateCloudSyncState({
+        status: 'unauthenticated',
+        userId: null,
+      });
+      return null;
+    }
+    return uid;
+  } catch (err) {
+    updateCloudSyncState({
+      status: 'error',
+      userId: null,
+      lastError: err instanceof Error ? err.message : 'Unable to check Supabase session.',
+      pendingRetry: true,
+    });
     return null;
   }
 }
@@ -115,26 +209,80 @@ async function getAuthenticatedUserId(): Promise<string | null> {
 export async function signInSupabaseWithGoogleIdToken(
   idToken?: string,
   nonce?: string
-): Promise<boolean> {
-  if (!supabase || !idToken) return false;
+): Promise<{ ok: boolean; userId: string | null; error: string | null }> {
+  if (!isSupabaseConfigured || !supabase) {
+    const diag = getSupabaseConfigDiagnostics();
+    const message = `Missing ${diag.missingVars.join(' and ')} in app build environment.`;
+    updateCloudSyncState({ status: 'unconfigured', userId: null, lastError: message });
+    return { ok: false, userId: null, error: message };
+  }
+
+  if (!idToken) {
+    const message =
+      'Google Sign-In did not return an ID token. Check Web Client ID configuration.';
+    updateCloudSyncState({ status: 'unauthenticated', userId: null, lastError: message });
+    return { ok: false, userId: null, error: message };
+  }
+
   try {
-    const { error } = await supabase.auth.signInWithIdToken({
+    const { data, error } = await supabase.auth.signInWithIdToken({
       provider: 'google',
       token: idToken,
       nonce,
     });
     if (error) {
-      console.warn('[Supabase] Google ID token sign-in skipped:', error.message);
-      return false;
+      const message = `Supabase Google Auth failed: ${error.message}`;
+      console.warn('[Supabase]', message);
+      updateCloudSyncState({
+        status: 'error',
+        userId: null,
+        lastError: message,
+        pendingRetry: false,
+      });
+      return { ok: false, userId: null, error: message };
     }
-    return true;
+    const uid = data?.user?.id ?? data?.session?.user?.id ?? null;
+    updateCloudSyncState({
+      status: uid ? 'synced' : 'unauthenticated',
+      userId: uid,
+      lastError: null,
+    });
+    return { ok: Boolean(uid), userId: uid, error: null };
   } catch (err) {
-    console.warn(
-      '[Supabase] Google ID token sign-in error:',
-      err instanceof Error ? err.message : err
-    );
-    return false;
+    const message = err instanceof Error ? err.message : 'Supabase sign-in failed.';
+    console.warn('[Supabase] Google ID token sign-in error:', message);
+    updateCloudSyncState({
+      status: 'error',
+      userId: null,
+      lastError: message,
+      pendingRetry: true,
+    });
+    return { ok: false, userId: null, error: message };
   }
+}
+
+/**
+ * Ensures an active Supabase Auth session exists when the user has a saved Google profile,
+ * automatically bridging a stored Google ID token if Supabase session is missing.
+ */
+export async function ensureSupabaseSessionFromProfile(
+  profile: GoogleAuthProfile | null
+): Promise<string | null> {
+  const existingUid = await getAuthenticatedUserId();
+  if (existingUid) return existingUid;
+  if (!isSupabaseConfigured || !supabase || !profile) return null;
+
+  if (profile.idToken) {
+    const res = await signInSupabaseWithGoogleIdToken(profile.idToken);
+    return res.userId;
+  }
+
+  updateCloudSyncState({
+    status: 'unauthenticated',
+    userId: null,
+    lastError: 'Please sign out and sign in with Google again to connect Supabase cloud sync.',
+  });
+  return null;
 }
 
 export async function signOutSupabase(): Promise<void> {
@@ -143,38 +291,82 @@ export async function signOutSupabase(): Promise<void> {
     await supabase.auth.signOut();
   } catch {
     // Ignore offline sign-out errors
+  } finally {
+    if (isSupabaseConfigured) {
+      updateCloudSyncState({
+        status: 'unauthenticated',
+        userId: null,
+        lastSyncedAt: null,
+        lastError: null,
+        pendingRetry: false,
+      });
+    }
   }
 }
 
 export async function syncMedicationUpsert(med: Medication): Promise<boolean> {
   const userId = await getAuthenticatedUserId();
-  if (!supabase || !userId) return false;
+  if (!supabase || !userId) {
+    if (isSupabaseConfigured) {
+      updateCloudSyncState({ pendingRetry: true });
+    }
+    return false;
+  }
 
   try {
     const { error } = await supabase
       .from('medications')
       .upsert(toMedicationRow(med, userId), { onConflict: 'id' });
     if (error) {
-      console.warn('[Supabase] medications upsert error:', error.message);
+      const message = `Supabase medications write failed (${error.code || 'error'}): ${error.message}`;
+      console.warn('[Supabase]', message);
+      updateCloudSyncState({
+        status: 'error',
+        userId,
+        lastError: message,
+        pendingRetry: true,
+      });
       return false;
     }
+    updateCloudSyncState({
+      status: 'synced',
+      userId,
+      lastSyncedAt: new Date().toISOString(),
+      lastError: null,
+    });
     return true;
-  } catch {
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'Network error syncing medication.';
+    updateCloudSyncState({
+      status: 'error',
+      userId,
+      lastError: message,
+      pendingRetry: true,
+    });
     return false;
   }
 }
 
 export async function syncMedicationDelete(medicationId: string): Promise<boolean> {
   const userId = await getAuthenticatedUserId();
-  if (!supabase || !userId) return false;
+  if (!supabase || !userId) {
+    if (isSupabaseConfigured) {
+      updateCloudSyncState({ pendingRetry: true });
+    }
+    return false;
+  }
 
   try {
-    await supabase
+    const doseDelRes = await supabase
       .from('dose_logs')
       .delete()
       .eq('medication_id', medicationId)
       .eq('user_id', userId)
       .in('status', ['pending', 'snoozed']);
+
+    if (doseDelRes.error) {
+      console.warn('[Supabase] dose_logs delete error:', doseDelRes.error.message);
+    }
 
     const { error } = await supabase
       .from('medications')
@@ -183,46 +375,100 @@ export async function syncMedicationDelete(medicationId: string): Promise<boolea
       .eq('user_id', userId);
 
     if (error) {
-      console.warn('[Supabase] medications delete error:', error.message);
+      const message = `Supabase medication delete failed (${error.code || 'error'}): ${error.message}`;
+      console.warn('[Supabase]', message);
+      updateCloudSyncState({
+        status: 'error',
+        userId,
+        lastError: message,
+        pendingRetry: true,
+      });
       return false;
     }
+    updateCloudSyncState({
+      status: 'synced',
+      userId,
+      lastSyncedAt: new Date().toISOString(),
+      lastError: null,
+    });
     return true;
-  } catch {
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'Network error deleting medication.';
+    updateCloudSyncState({
+      status: 'error',
+      userId,
+      lastError: message,
+      pendingRetry: true,
+    });
     return false;
   }
 }
 
 export async function syncDoseLogUpsert(dose: DoseEvent): Promise<boolean> {
   const userId = await getAuthenticatedUserId();
-  if (!supabase || !userId) return false;
+  if (!supabase || !userId) {
+    if (isSupabaseConfigured) {
+      updateCloudSyncState({ pendingRetry: true });
+    }
+    return false;
+  }
 
   try {
     const { error } = await supabase
       .from('dose_logs')
       .upsert(toDoseLogRow(dose, userId), { onConflict: 'id' });
     if (error) {
-      console.warn('[Supabase] dose_logs upsert error:', error.message);
+      const message = `Supabase dose_logs write failed (${error.code || 'error'}): ${error.message}`;
+      console.warn('[Supabase]', message);
+      updateCloudSyncState({
+        status: 'error',
+        userId,
+        lastError: message,
+        pendingRetry: true,
+      });
       return false;
     }
+    updateCloudSyncState({
+      status: 'synced',
+      userId,
+      lastSyncedAt: new Date().toISOString(),
+      lastError: null,
+    });
     return true;
-  } catch {
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'Network error syncing dose log.';
+    updateCloudSyncState({
+      status: 'error',
+      userId,
+      lastError: message,
+      pendingRetry: true,
+    });
     return false;
   }
 }
 
 /**
  * Pulls remote medications and dose_logs for the signed-in user into encrypted local SQLite,
- * and pushes any locally created records that don't yet exist on Supabase.
+ * and pushes any locally created or newer records to Supabase.
  */
 export async function syncAllWithSupabase(db: EncryptedPillDatabase): Promise<{
   synced: boolean;
   medicationsCount: number;
   doseLogsCount: number;
+  error: string | null;
 }> {
-  const userId = await getAuthenticatedUserId();
+  const profile = await db.getGoogleAuthProfile();
+  const userId = await ensureSupabaseSessionFromProfile(profile);
   if (!supabase || !userId) {
-    return { synced: false, medicationsCount: 0, doseLogsCount: 0 };
+    return {
+      synced: false,
+      medicationsCount: 0,
+      doseLogsCount: 0,
+      error: cloudSyncState.lastError,
+    };
   }
+
+  updateCloudSyncState({ status: 'syncing', userId, lastError: null });
 
   try {
     const [remoteMedsRes, remoteDosesRes] = await Promise.all([
@@ -231,33 +477,68 @@ export async function syncAllWithSupabase(db: EncryptedPillDatabase): Promise<{
     ]);
 
     if (remoteMedsRes.error || remoteDosesRes.error) {
-      return { synced: false, medicationsCount: 0, doseLogsCount: 0 };
+      const errMsg =
+        remoteMedsRes.error?.message ||
+        remoteDosesRes.error?.message ||
+        'Failed to read Supabase tables.';
+      const fullMsg = `Supabase sync read failed: ${errMsg}`;
+      console.warn('[Supabase]', fullMsg);
+      updateCloudSyncState({
+        status: 'error',
+        userId,
+        lastError: fullMsg,
+        pendingRetry: true,
+      });
+      return { synced: false, medicationsCount: 0, doseLogsCount: 0, error: fullMsg };
     }
 
     const localMeds = await db.getAllMedications();
     const localMedMap = new Map(localMeds.map((m) => [m.id, m]));
     const remoteMeds = (remoteMedsRes.data ?? []) as SupabaseMedicationRow[];
+    const remoteMedMap = new Map(remoteMeds.map((r) => [r.id, r]));
 
     for (const row of remoteMeds) {
       const remoteMed = fromMedicationRow(row);
       const localMed = localMedMap.get(remoteMed.id);
-      if (!localMed || new Date(remoteMed.updatedAt).getTime() > new Date(localMed.updatedAt).getTime()) {
+      if (
+        !localMed ||
+        new Date(remoteMed.updatedAt).getTime() > new Date(localMed.updatedAt).getTime()
+      ) {
         await db.saveMedication(remoteMed);
       }
     }
 
-    const remoteMedIds = new Set(remoteMeds.map((r) => r.id));
+    const medsToPush: SupabaseMedicationRow[] = [];
     for (const localMed of localMeds) {
-      if (!remoteMedIds.has(localMed.id)) {
-        await supabase
-          .from('medications')
-          .upsert(toMedicationRow(localMed, userId), { onConflict: 'id' });
+      const remoteRow = remoteMedMap.get(localMed.id);
+      if (
+        !remoteRow ||
+        new Date(localMed.updatedAt).getTime() > new Date(remoteRow.updated_at).getTime()
+      ) {
+        medsToPush.push(toMedicationRow(localMed, userId));
+      }
+    }
+    if (medsToPush.length > 0) {
+      const pushMedsRes = await supabase
+        .from('medications')
+        .upsert(medsToPush, { onConflict: 'id' });
+      if (pushMedsRes.error) {
+        const fullMsg = `Supabase medications push failed (${pushMedsRes.error.code || 'error'}): ${pushMedsRes.error.message}`;
+        console.warn('[Supabase]', fullMsg);
+        updateCloudSyncState({
+          status: 'error',
+          userId,
+          lastError: fullMsg,
+          pendingRetry: true,
+        });
+        return { synced: false, medicationsCount: 0, doseLogsCount: 0, error: fullMsg };
       }
     }
 
     const localDoses = await db.getAllDoseEvents();
     const localDoseMap = new Map(localDoses.map((d) => [d.id, d]));
     const remoteDoses = (remoteDosesRes.data ?? []) as SupabaseDoseLogRow[];
+    const remoteDoseMap = new Map(remoteDoses.map((r) => [r.id, r]));
 
     for (const row of remoteDoses) {
       const remoteDose = fromDoseLogRow(row);
@@ -267,20 +548,64 @@ export async function syncAllWithSupabase(db: EncryptedPillDatabase): Promise<{
       }
     }
 
-    const remoteDoseIds = new Set(remoteDoses.map((r) => r.id));
-    const unsyncedLocalDoses = localDoses
-      .filter((d) => !remoteDoseIds.has(d.id))
+    const dosesToPush = localDoses
+      .filter((localDose) => {
+        const remoteRow = remoteDoseMap.get(localDose.id);
+        if (!remoteRow) return true;
+        if (remoteRow.status === 'pending' && localDose.status !== 'pending') return true;
+        if (
+          localDose.actedAt &&
+          (!remoteRow.acted_at ||
+            new Date(localDose.actedAt).getTime() > new Date(remoteRow.acted_at).getTime())
+        ) {
+          return true;
+        }
+        return false;
+      })
       .map((d) => toDoseLogRow(d, userId));
-    if (unsyncedLocalDoses.length > 0) {
-      await supabase.from('dose_logs').upsert(unsyncedLocalDoses, { onConflict: 'id' });
+
+    if (dosesToPush.length > 0) {
+      const pushDosesRes = await supabase
+        .from('dose_logs')
+        .upsert(dosesToPush, { onConflict: 'id' });
+      if (pushDosesRes.error) {
+        const fullMsg = `Supabase dose_logs push failed (${pushDosesRes.error.code || 'error'}): ${pushDosesRes.error.message}`;
+        console.warn('[Supabase]', fullMsg);
+        updateCloudSyncState({
+          status: 'error',
+          userId,
+          lastError: fullMsg,
+          pendingRetry: true,
+        });
+        return { synced: false, medicationsCount: 0, doseLogsCount: 0, error: fullMsg };
+      }
     }
+
+    const syncedAt = new Date().toISOString();
+    updateCloudSyncState({
+      status: 'synced',
+      userId,
+      lastSyncedAt: syncedAt,
+      lastError: null,
+      pendingRetry: false,
+    });
 
     return {
       synced: true,
-      medicationsCount: remoteMeds.length,
-      doseLogsCount: remoteDoses.length,
+      medicationsCount: Math.max(remoteMeds.length, localMeds.length),
+      doseLogsCount: Math.max(remoteDoses.length, localDoses.length),
+      error: null,
     };
-  } catch {
-    return { synced: false, medicationsCount: 0, doseLogsCount: 0 };
+  } catch (err) {
+    const fullMsg =
+      err instanceof Error ? `Supabase sync error: ${err.message}` : 'Supabase sync failed.';
+    console.warn('[Supabase]', fullMsg);
+    updateCloudSyncState({
+      status: 'error',
+      userId,
+      lastError: fullMsg,
+      pendingRetry: true,
+    });
+    return { synced: false, medicationsCount: 0, doseLogsCount: 0, error: fullMsg };
   }
 }

@@ -67,6 +67,8 @@ export default ({ config }: ConfigContext): ExpoConfig => ({
     googleAndroidClientId:
       process.env.EXPO_PUBLIC_GOOGLE_ANDROID_CLIENT_ID ||
       '13504827014-k2d48d1gpbet472oieca7ft2lk0sfqpu.apps.googleusercontent.com',
+    supabaseUrl: process.env.EXPO_PUBLIC_SUPABASE_URL || '',
+    supabaseKey: process.env.EXPO_PUBLIC_SUPABASE_KEY || '',
     eas: {
       ...config.extra?.eas,
       projectId: '7f11aa34-3eeb-49f0-9597-98b1f0da6825',
