@@ -14,6 +14,7 @@ export async function syncDosesAndDetectMissed(
   medications: Medication[];
   doses: DoseEvent[];
   newlyMissedCount: number;
+  newlyMissedDoses: DoseEvent[];
   refillAlerts: RefillAlert[];
 }> {
   const medications = await db.getAllMedications();
@@ -41,7 +42,7 @@ export async function syncDosesAndDetectMissed(
   }
 
   const pendingOrSnoozed = await db.getDoseEventsByStatus(['pending', 'snoozed']);
-  let newlyMissedCount = 0;
+  const newlyMissedDoses: DoseEvent[] = [];
 
   for (const dose of pendingOrSnoozed) {
     const med = medById.get(dose.medicationId);
@@ -52,19 +53,26 @@ export async function syncDosesAndDetectMissed(
     const deadlineMs = referenceMs + windowMinutes * 60_000;
 
     if (now.getTime() > deadlineMs) {
-      await db.upsertDoseEvent({
+      const missedDose: DoseEvent = {
         ...dose,
         status: 'missed',
         snoozedUntil: undefined,
-      });
-      newlyMissedCount += 1;
+      };
+      await db.upsertDoseEvent(missedDose);
+      newlyMissedDoses.push(missedDose);
     }
   }
 
   const doses = await db.getAllDoseEvents();
   const refillAlerts = computeLowStockAlerts(medications);
 
-  return { medications, doses, newlyMissedCount, refillAlerts };
+  return {
+    medications,
+    doses,
+    newlyMissedCount: newlyMissedDoses.length,
+    newlyMissedDoses,
+    refillAlerts,
+  };
 }
 
 export function computeLowStockAlerts(medications: Medication[]): RefillAlert[] {

@@ -52,6 +52,14 @@ import {
   rescheduleAllDoseNotifications,
   scheduleTestAlarmNotification,
 } from './src/services/notifications';
+import {
+  signInSupabaseWithGoogleIdToken,
+  signOutSupabase,
+  syncAllWithSupabase,
+  syncDoseLogUpsert,
+  syncMedicationDelete,
+  syncMedicationUpsert,
+} from './src/services/supabaseSync';
 import { DEFAULT_PRIVACY_SETTINGS, EncryptedPillDatabase } from './src/storage/database';
 import { Colors, Spacing, Typography } from './src/theme/accessibility';
 import {
@@ -168,6 +176,12 @@ function PillReminderContent() {
       setDoses(sync.doses);
       setRefillAlerts(sync.refillAlerts);
 
+      if (sync.newlyMissedDoses.length > 0) {
+        for (const missedDose of sync.newlyMissedDoses) {
+          void syncDoseLogUpsert(missedDose);
+        }
+      }
+
       checkDueAlarmsNow(sync.doses, currentPrivacy);
 
       if (rescheduleAlarms) {
@@ -200,6 +214,9 @@ function PillReminderContent() {
                   })
                 : null;
               if (profile) {
+                if (webCallback.idToken) {
+                  await signInSupabaseWithGoogleIdToken(webCallback.idToken, webCallback.nonce);
+                }
                 await db.saveGoogleAuthProfile(profile);
                 if (mounted) {
                   setGoogleUser(profile);
@@ -223,6 +240,7 @@ function PillReminderContent() {
           }
         }
 
+        await syncAllWithSupabase(db);
         if (mounted) {
           await refreshState(true);
         }
@@ -344,6 +362,11 @@ function PillReminderContent() {
       if (!db) return;
       try {
         const result = await db.markDoseTakenAndDecrementRefill(doseId, new Date().toISOString());
+        await syncDoseLogUpsert(result.event);
+        const updatedMed = await db.getMedicationById(result.event.medicationId);
+        if (updatedMed) {
+          await syncMedicationUpsert(updatedMed);
+        }
         await refreshState(true);
         if (result.refillAlert) {
           showAlert(
@@ -370,7 +393,8 @@ function PillReminderContent() {
         const snoozedUntil = new Date(
           Date.now() + currentPrivacy.snoozeMinutes * 60_000
         ).toISOString();
-        await db.snoozeDose(doseId, snoozedUntil);
+        const updated = await db.snoozeDose(doseId, snoozedUntil);
+        await syncDoseLogUpsert(updated);
         await refreshState(true);
       } catch (err) {
         showAlert('Error', err instanceof Error ? err.message : 'Unable to snooze dose.');
@@ -387,7 +411,8 @@ function PillReminderContent() {
       const db = dbRef.current;
       if (!db) return;
       try {
-        await db.markDoseSkipped(doseId, new Date().toISOString());
+        const updated = await db.markDoseSkipped(doseId, new Date().toISOString());
+        await syncDoseLogUpsert(updated);
         await refreshState(true);
       } catch (err) {
         showAlert('Error', err instanceof Error ? err.message : 'Unable to skip dose.');
@@ -483,6 +508,7 @@ function PillReminderContent() {
     const db = dbRef.current;
     if (!db) return;
     await db.saveMedication(med);
+    await syncMedicationUpsert(med);
     await refreshState(true);
   };
 
@@ -494,6 +520,7 @@ function PillReminderContent() {
     const db = dbRef.current;
     if (!db) return;
     await db.deleteMedication(medId);
+    await syncMedicationDelete(medId);
     await refreshState(true);
   };
 
@@ -502,6 +529,7 @@ function PillReminderContent() {
     if (!db) return;
     try {
       const updated = await db.addRefillPills(medId, amount, new Date().toISOString());
+      await syncMedicationUpsert(updated);
       await refreshState(false);
       showAlert('Refill Recorded', `${updated.name} now has ${updated.totalPills} pills.`);
     } catch (err) {
@@ -541,10 +569,15 @@ function PillReminderContent() {
       try {
         const profile = await signInWithNativeGoogle();
         if (profile) {
+          if (profile.idToken) {
+            await signInSupabaseWithGoogleIdToken(profile.idToken);
+          }
           if (dbRef.current) {
             await dbRef.current.saveGoogleAuthProfile(profile);
+            await syncAllWithSupabase(dbRef.current);
           }
           setGoogleUser(profile);
+          await refreshState(true);
           showAlert('Signed In', `Connected Google account: ${profile.email}`);
         }
       } catch (err) {
@@ -567,6 +600,7 @@ function PillReminderContent() {
     if (Platform.OS === 'android') {
       await signOutNativeGoogle();
     }
+    await signOutSupabase();
     const db = dbRef.current;
     if (!db) return;
     await db.saveGoogleAuthProfile(null);

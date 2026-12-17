@@ -19,6 +19,7 @@ const WEB_OAUTH_STATE_KEY = 'pill_reminder_web_oauth_state_v1';
 interface StoredWebOAuthState {
   state: string;
   codeVerifier?: string;
+  nonce?: string;
 }
 
 export function getEffectiveGoogleClientId(): string {
@@ -70,6 +71,12 @@ function generateRandomUrlSafeString(byteLength = 24): string {
   return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
+async function sha256Hex(input: string): Promise<string> {
+  const encoded = new TextEncoder().encode(input);
+  const digest = await globalThis.crypto.subtle.digest('SHA-256', encoded);
+  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
 async function computePkceChallenge(verifier: string): Promise<string> {
   const encoded = new TextEncoder().encode(verifier);
   const digest = await globalThis.crypto.subtle.digest('SHA-256', encoded);
@@ -98,7 +105,7 @@ export async function startWebGoogleRedirectSignIn(options?: {
   const params = new URLSearchParams({
     client_id: clientId,
     redirect_uri: redirectUri,
-    response_type: useCodeFlow ? 'code' : 'token',
+    response_type: useCodeFlow ? 'code' : 'token id_token',
     scope: GOOGLE_OAUTH_CONFIG.scopes.join(' '),
     state,
     prompt: 'select_account',
@@ -112,6 +119,11 @@ export async function startWebGoogleRedirectSignIn(options?: {
     storedState.codeVerifier = codeVerifier;
     params.set('code_challenge', codeChallenge);
     params.set('code_challenge_method', 'S256');
+  } else if (!useCodeFlow && globalThis.crypto?.subtle) {
+    const rawNonce = generateRandomUrlSafeString(16);
+    const hashedNonce = await sha256Hex(rawNonce);
+    storedState.nonce = rawNonce;
+    params.set('nonce', hashedNonce);
   }
 
   try {
@@ -125,7 +137,14 @@ export async function startWebGoogleRedirectSignIn(options?: {
 }
 
 export type WebOAuthCallbackResult =
-  | { type: 'success'; accessToken?: string; code?: string; codeVerifier?: string }
+  | {
+      type: 'success';
+      accessToken?: string;
+      idToken?: string;
+      nonce?: string;
+      code?: string;
+      codeVerifier?: string;
+    }
   | { type: 'error'; message: string }
   | null;
 
@@ -145,13 +164,14 @@ export function consumeWebGoogleRedirectCallback(): WebOAuthCallbackResult {
   const searchParams = new URLSearchParams(searchStr);
 
   const accessToken = hashParams.get('access_token') || searchParams.get('access_token');
+  const idToken = hashParams.get('id_token') || searchParams.get('id_token');
   const code = searchParams.get('code') || hashParams.get('code');
   const error = searchParams.get('error') || hashParams.get('error');
   const errorDesc =
     searchParams.get('error_description') || hashParams.get('error_description');
   const returnedState = hashParams.get('state') || searchParams.get('state');
 
-  if (!accessToken && !code && !error) {
+  if (!accessToken && !idToken && !code && !error) {
     return null;
   }
 
@@ -190,6 +210,8 @@ export function consumeWebGoogleRedirectCallback(): WebOAuthCallbackResult {
   return {
     type: 'success',
     accessToken: accessToken || undefined,
+    idToken: idToken || undefined,
+    nonce: expected?.nonce,
     code: code || undefined,
     codeVerifier: expected?.codeVerifier,
   };
