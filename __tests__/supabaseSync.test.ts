@@ -228,4 +228,88 @@ describe('Supabase configuration, RLS sync, and env hygiene', () => {
     expect(state.pendingRetry).toBe(true);
     expect(state.lastError).toContain('row-level security policy');
   });
+
+  it('recovers from PGRST204 missing column (e.g. dose_window_minutes) by stripping and retrying', async () => {
+    const medPayloads: Record<string, unknown>[] = [];
+    let medCall = 0;
+
+    jest.doMock('../src/lib/supabase', () => ({
+      isSupabaseConfigured: true,
+      getSupabaseConfigDiagnostics: () => ({
+        configured: true,
+        missingVars: [],
+        hasUrl: true,
+        hasKey: true,
+      }),
+      supabase: {
+        auth: {
+          getSession: async () => ({
+            data: { session: { user: { id: 'user_uuid_pgrst' } } },
+            error: null,
+          }),
+        },
+        from: (table: string) => ({
+          upsert: async (payload: Record<string, unknown>) => {
+            if (table === 'medications') {
+              medCall += 1;
+              medPayloads.push(payload);
+              if (medCall === 1) {
+                return {
+                  error: {
+                    code: 'PGRST204',
+                    message:
+                      'Could not find the "dose_window_minutes" column of "medications" in the schema cache',
+                  },
+                };
+              }
+            }
+            return { error: null };
+          },
+        }),
+      },
+    }));
+
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const schemaSync = require('../src/services/supabaseSync');
+    const med: Medication = {
+      id: 'med_pgrst_1',
+      name: 'Lisinopril',
+      dosage: '10 mg',
+      schedule: { type: 'daily', timesOfDay: ['08:00'] },
+      totalPills: 30,
+      pillsPerDose: 1,
+      lowStockThreshold: 7,
+      doseWindowMinutes: 60,
+      isActive: true,
+      createdAt: '2026-12-18T08:00:00.000Z',
+      updatedAt: '2026-12-18T08:00:00.000Z',
+    };
+
+    const ok = await schemaSync.syncMedicationUpsert(med);
+    expect(ok).toBe(true);
+    expect(medPayloads).toHaveLength(2);
+    expect(medPayloads[0]).toHaveProperty('dose_window_minutes', 60);
+    expect(medPayloads[1]).not.toHaveProperty('dose_window_minutes');
+    expect(schemaSync.getCloudSyncState().status).toBe('synced');
+  });
+
+  it('keeps SettingsScreen, OfflineStatusBanner, and App.tsx free of manual sync or Supabase UI text', () => {
+    const settingsSrc = fs.readFileSync(
+      path.resolve(__dirname, '../src/screens/SettingsScreen.tsx'),
+      'utf8'
+    );
+    const bannerSrc = fs.readFileSync(
+      path.resolve(__dirname, '../src/components/OfflineStatusBanner.tsx'),
+      'utf8'
+    );
+    const appSrc = fs.readFileSync(path.resolve(__dirname, '../App.tsx'), 'utf8');
+
+    for (const content of [settingsSrc, bannerSrc]) {
+      expect(content).not.toContain('Supabase');
+      expect(content).not.toContain('Cloud Sync');
+      expect(content).not.toContain('Sync Cloud Data');
+    }
+    expect(appSrc).not.toContain('Cloud Sync');
+    expect(appSrc).not.toContain('with Supabase');
+  });
 });

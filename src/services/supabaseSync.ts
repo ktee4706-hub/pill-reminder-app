@@ -7,30 +7,30 @@ export interface SupabaseMedicationRow {
   user_id: string;
   name: string;
   dosage: string;
-  instructions: string | null;
-  patient_label: string | null;
-  schedule: ScheduleRule;
-  total_pills: number;
-  pills_per_dose: number;
-  low_stock_threshold: number;
-  dose_window_minutes: number;
-  is_active: boolean;
-  created_at: string;
-  updated_at: string;
+  instructions?: string | null;
+  patient_label?: string | null;
+  schedule?: ScheduleRule;
+  total_pills?: number;
+  pills_per_dose?: number;
+  low_stock_threshold?: number;
+  dose_window_minutes?: number;
+  is_active?: boolean;
+  created_at?: string;
+  updated_at?: string;
 }
 
 export interface SupabaseDoseLogRow {
   id: string;
   user_id: string;
   medication_id: string;
-  medication_name: string;
-  dosage: string;
-  patient_label: string | null;
+  medication_name?: string;
+  dosage?: string;
+  patient_label?: string | null;
   scheduled_at: string;
   status: DoseEvent['status'];
-  snoozed_until: string | null;
-  acted_at: string | null;
-  notes: string | null;
+  snoozed_until?: string | null;
+  acted_at?: string | null;
+  notes?: string | null;
 }
 
 export type CloudSyncStatus =
@@ -46,6 +46,17 @@ export interface CloudSyncState {
   lastSyncedAt: string | null;
   lastError: string | null;
   pendingRetry: boolean;
+}
+
+function logDebugWarn(message: string, detail?: unknown): void {
+  const isDev = typeof __DEV__ === 'undefined' ? true : __DEV__;
+  if (isDev) {
+    if (detail !== undefined) {
+      console.warn(message, detail);
+    } else {
+      console.warn(message);
+    }
+  }
 }
 
 function buildInitialCloudSyncState(): CloudSyncState {
@@ -70,6 +81,8 @@ function buildInitialCloudSyncState(): CloudSyncState {
 
 let cloudSyncState: CloudSyncState = buildInitialCloudSyncState();
 const listeners = new Set<(state: CloudSyncState) => void>();
+const unsupportedMedicationColumns = new Set<string>();
+const unsupportedDoseLogColumns = new Set<string>();
 
 function updateCloudSyncState(patch: Partial<CloudSyncState>): void {
   cloudSyncState = { ...cloudSyncState, ...patch };
@@ -95,6 +108,8 @@ export function subscribeCloudSyncState(
 export function resetCloudSyncStateForTest(): void {
   cloudSyncState = buildInitialCloudSyncState();
   listeners.clear();
+  unsupportedMedicationColumns.clear();
+  unsupportedDoseLogColumns.clear();
 }
 
 export function toMedicationRow(med: Medication, userId: string): SupabaseMedicationRow {
@@ -116,21 +131,24 @@ export function toMedicationRow(med: Medication, userId: string): SupabaseMedica
   };
 }
 
-export function fromMedicationRow(row: SupabaseMedicationRow): Medication {
+export function fromMedicationRow(
+  row: SupabaseMedicationRow,
+  existingLocal?: Medication
+): Medication {
   return {
     id: row.id,
     name: row.name,
     dosage: row.dosage,
-    instructions: row.instructions ?? undefined,
-    patientLabel: row.patient_label ?? undefined,
-    schedule: row.schedule,
-    totalPills: row.total_pills,
-    pillsPerDose: row.pills_per_dose,
-    lowStockThreshold: row.low_stock_threshold,
-    doseWindowMinutes: row.dose_window_minutes,
-    isActive: row.is_active,
-    createdAt: row.created_at,
-    updatedAt: row.updated_at,
+    instructions: row.instructions ?? existingLocal?.instructions ?? undefined,
+    patientLabel: row.patient_label ?? existingLocal?.patientLabel ?? undefined,
+    schedule: row.schedule ?? existingLocal?.schedule ?? { type: 'daily', timesOfDay: ['08:00'] },
+    totalPills: row.total_pills ?? existingLocal?.totalPills ?? 0,
+    pillsPerDose: row.pills_per_dose ?? existingLocal?.pillsPerDose ?? 1,
+    lowStockThreshold: row.low_stock_threshold ?? existingLocal?.lowStockThreshold ?? 7,
+    doseWindowMinutes: row.dose_window_minutes ?? existingLocal?.doseWindowMinutes ?? 60,
+    isActive: row.is_active ?? existingLocal?.isActive ?? true,
+    createdAt: row.created_at ?? existingLocal?.createdAt ?? new Date().toISOString(),
+    updatedAt: row.updated_at ?? existingLocal?.updatedAt ?? new Date().toISOString(),
   };
 }
 
@@ -150,19 +168,80 @@ export function toDoseLogRow(dose: DoseEvent, userId: string): SupabaseDoseLogRo
   };
 }
 
-export function fromDoseLogRow(row: SupabaseDoseLogRow): DoseEvent {
+export function fromDoseLogRow(row: SupabaseDoseLogRow, existingLocal?: DoseEvent): DoseEvent {
   return {
     id: row.id,
     medicationId: row.medication_id,
-    medicationName: row.medication_name,
-    dosage: row.dosage,
-    patientLabel: row.patient_label ?? undefined,
+    medicationName: row.medication_name ?? existingLocal?.medicationName ?? 'Medication',
+    dosage: row.dosage ?? existingLocal?.dosage ?? '',
+    patientLabel: row.patient_label ?? existingLocal?.patientLabel ?? undefined,
     scheduledAt: row.scheduled_at,
     status: row.status,
-    snoozedUntil: row.snoozed_until ?? undefined,
-    actedAt: row.acted_at ?? undefined,
-    notes: row.notes ?? undefined,
+    snoozedUntil: row.snoozed_until ?? existingLocal?.snoozedUntil ?? undefined,
+    actedAt: row.acted_at ?? existingLocal?.actedAt ?? undefined,
+    notes: row.notes ?? existingLocal?.notes ?? undefined,
   };
+}
+
+function extractMissingColumnFromPgrst204(error: {
+  code?: string;
+  message?: string;
+}): string | null {
+  if (error.code !== 'PGRST204' && !error.message?.includes('schema cache')) {
+    return null;
+  }
+  const match = /Could not find the ['"]([^'"]+)['"] column/.exec(error.message || '');
+  return match ? match[1] : null;
+}
+
+function omitColumns<T extends object>(rows: T[], excluded: Set<string>): Record<string, unknown>[] {
+  return rows.map((row) => {
+    const copy: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(row as Record<string, unknown>)) {
+      if (!excluded.has(key)) {
+        copy[key] = value;
+      }
+    }
+    return copy;
+  });
+}
+
+async function upsertRowsWithSchemaFallback(
+  table: 'medications' | 'dose_logs',
+  rows: (SupabaseMedicationRow | SupabaseDoseLogRow)[],
+  unsupportedCols: Set<string>
+): Promise<{ error: { code?: string; message: string } | null }> {
+  if (!supabase || rows.length === 0) return { error: null };
+
+  // Retry stripping any optional columns reported missing by PostgREST (PGRST204)
+  for (let attempt = 0; attempt < 12; attempt += 1) {
+    const payload = omitColumns(rows, unsupportedCols);
+    const { error } = await supabase
+      .from(table)
+      .upsert(payload.length === 1 ? payload[0] : payload, { onConflict: 'id' });
+
+    if (!error) {
+      return { error: null };
+    }
+
+    const missingCol = extractMissingColumnFromPgrst204(error);
+    if (
+      missingCol &&
+      missingCol !== 'id' &&
+      missingCol !== 'user_id' &&
+      !unsupportedCols.has(missingCol)
+    ) {
+      unsupportedCols.add(missingCol);
+      logDebugWarn(
+        `[Supabase] Column "${missingCol}" missing in "${table}" schema cache; omitting and retrying.`
+      );
+      continue;
+    }
+
+    return { error };
+  }
+
+  return { error: { code: 'PGRST204', message: `Exceeded schema retry limit for ${table}.` } };
 }
 
 async function getAuthenticatedUserId(): Promise<string | null> {
@@ -232,7 +311,7 @@ export async function signInSupabaseWithGoogleIdToken(
     });
     if (error) {
       const message = `Supabase Google Auth failed: ${error.message}`;
-      console.warn('[Supabase]', message);
+      logDebugWarn('[Supabase]', message);
       updateCloudSyncState({
         status: 'error',
         userId: null,
@@ -250,7 +329,7 @@ export async function signInSupabaseWithGoogleIdToken(
     return { ok: Boolean(uid), userId: uid, error: null };
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Supabase sign-in failed.';
-    console.warn('[Supabase] Google ID token sign-in error:', message);
+    logDebugWarn('[Supabase] Google ID token sign-in error:', message);
     updateCloudSyncState({
       status: 'error',
       userId: null,
@@ -280,7 +359,7 @@ export async function ensureSupabaseSessionFromProfile(
   updateCloudSyncState({
     status: 'unauthenticated',
     userId: null,
-    lastError: 'Please sign out and sign in with Google again to connect Supabase cloud sync.',
+    lastError: 'Google session requires re-authentication for background sync.',
   });
   return null;
 }
@@ -314,12 +393,14 @@ export async function syncMedicationUpsert(med: Medication): Promise<boolean> {
   }
 
   try {
-    const { error } = await supabase
-      .from('medications')
-      .upsert(toMedicationRow(med, userId), { onConflict: 'id' });
+    const { error } = await upsertRowsWithSchemaFallback(
+      'medications',
+      [toMedicationRow(med, userId)],
+      unsupportedMedicationColumns
+    );
     if (error) {
       const message = `Supabase medications write failed (${error.code || 'error'}): ${error.message}`;
-      console.warn('[Supabase]', message);
+      logDebugWarn('[Supabase]', message);
       updateCloudSyncState({
         status: 'error',
         userId,
@@ -337,6 +418,7 @@ export async function syncMedicationUpsert(med: Medication): Promise<boolean> {
     return true;
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Network error syncing medication.';
+    logDebugWarn('[Supabase]', message);
     updateCloudSyncState({
       status: 'error',
       userId,
@@ -365,7 +447,7 @@ export async function syncMedicationDelete(medicationId: string): Promise<boolea
       .in('status', ['pending', 'snoozed']);
 
     if (doseDelRes.error) {
-      console.warn('[Supabase] dose_logs delete error:', doseDelRes.error.message);
+      logDebugWarn('[Supabase] dose_logs delete error:', doseDelRes.error.message);
     }
 
     const { error } = await supabase
@@ -376,7 +458,7 @@ export async function syncMedicationDelete(medicationId: string): Promise<boolea
 
     if (error) {
       const message = `Supabase medication delete failed (${error.code || 'error'}): ${error.message}`;
-      console.warn('[Supabase]', message);
+      logDebugWarn('[Supabase]', message);
       updateCloudSyncState({
         status: 'error',
         userId,
@@ -394,6 +476,7 @@ export async function syncMedicationDelete(medicationId: string): Promise<boolea
     return true;
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Network error deleting medication.';
+    logDebugWarn('[Supabase]', message);
     updateCloudSyncState({
       status: 'error',
       userId,
@@ -414,12 +497,14 @@ export async function syncDoseLogUpsert(dose: DoseEvent): Promise<boolean> {
   }
 
   try {
-    const { error } = await supabase
-      .from('dose_logs')
-      .upsert(toDoseLogRow(dose, userId), { onConflict: 'id' });
+    const { error } = await upsertRowsWithSchemaFallback(
+      'dose_logs',
+      [toDoseLogRow(dose, userId)],
+      unsupportedDoseLogColumns
+    );
     if (error) {
       const message = `Supabase dose_logs write failed (${error.code || 'error'}): ${error.message}`;
-      console.warn('[Supabase]', message);
+      logDebugWarn('[Supabase]', message);
       updateCloudSyncState({
         status: 'error',
         userId,
@@ -437,6 +522,7 @@ export async function syncDoseLogUpsert(dose: DoseEvent): Promise<boolean> {
     return true;
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Network error syncing dose log.';
+    logDebugWarn('[Supabase]', message);
     updateCloudSyncState({
       status: 'error',
       userId,
@@ -482,7 +568,7 @@ export async function syncAllWithSupabase(db: EncryptedPillDatabase): Promise<{
         remoteDosesRes.error?.message ||
         'Failed to read Supabase tables.';
       const fullMsg = `Supabase sync read failed: ${errMsg}`;
-      console.warn('[Supabase]', fullMsg);
+      logDebugWarn('[Supabase]', fullMsg);
       updateCloudSyncState({
         status: 'error',
         userId,
@@ -498,11 +584,12 @@ export async function syncAllWithSupabase(db: EncryptedPillDatabase): Promise<{
     const remoteMedMap = new Map(remoteMeds.map((r) => [r.id, r]));
 
     for (const row of remoteMeds) {
-      const remoteMed = fromMedicationRow(row);
-      const localMed = localMedMap.get(remoteMed.id);
+      const localMed = localMedMap.get(row.id);
+      const remoteMed = fromMedicationRow(row, localMed);
       if (
         !localMed ||
-        new Date(remoteMed.updatedAt).getTime() > new Date(localMed.updatedAt).getTime()
+        (row.updated_at &&
+          new Date(remoteMed.updatedAt).getTime() > new Date(localMed.updatedAt).getTime())
       ) {
         await db.saveMedication(remoteMed);
       }
@@ -513,18 +600,21 @@ export async function syncAllWithSupabase(db: EncryptedPillDatabase): Promise<{
       const remoteRow = remoteMedMap.get(localMed.id);
       if (
         !remoteRow ||
-        new Date(localMed.updatedAt).getTime() > new Date(remoteRow.updated_at).getTime()
+        (remoteRow.updated_at &&
+          new Date(localMed.updatedAt).getTime() > new Date(remoteRow.updated_at).getTime())
       ) {
         medsToPush.push(toMedicationRow(localMed, userId));
       }
     }
     if (medsToPush.length > 0) {
-      const pushMedsRes = await supabase
-        .from('medications')
-        .upsert(medsToPush, { onConflict: 'id' });
+      const pushMedsRes = await upsertRowsWithSchemaFallback(
+        'medications',
+        medsToPush,
+        unsupportedMedicationColumns
+      );
       if (pushMedsRes.error) {
         const fullMsg = `Supabase medications push failed (${pushMedsRes.error.code || 'error'}): ${pushMedsRes.error.message}`;
-        console.warn('[Supabase]', fullMsg);
+        logDebugWarn('[Supabase]', fullMsg);
         updateCloudSyncState({
           status: 'error',
           userId,
@@ -541,8 +631,8 @@ export async function syncAllWithSupabase(db: EncryptedPillDatabase): Promise<{
     const remoteDoseMap = new Map(remoteDoses.map((r) => [r.id, r]));
 
     for (const row of remoteDoses) {
-      const remoteDose = fromDoseLogRow(row);
-      const localDose = localDoseMap.get(remoteDose.id);
+      const localDose = localDoseMap.get(row.id);
+      const remoteDose = fromDoseLogRow(row, localDose);
       if (!localDose || (localDose.status === 'pending' && remoteDose.status !== 'pending')) {
         await db.upsertDoseEvent(remoteDose);
       }
@@ -565,12 +655,14 @@ export async function syncAllWithSupabase(db: EncryptedPillDatabase): Promise<{
       .map((d) => toDoseLogRow(d, userId));
 
     if (dosesToPush.length > 0) {
-      const pushDosesRes = await supabase
-        .from('dose_logs')
-        .upsert(dosesToPush, { onConflict: 'id' });
+      const pushDosesRes = await upsertRowsWithSchemaFallback(
+        'dose_logs',
+        dosesToPush,
+        unsupportedDoseLogColumns
+      );
       if (pushDosesRes.error) {
         const fullMsg = `Supabase dose_logs push failed (${pushDosesRes.error.code || 'error'}): ${pushDosesRes.error.message}`;
-        console.warn('[Supabase]', fullMsg);
+        logDebugWarn('[Supabase]', fullMsg);
         updateCloudSyncState({
           status: 'error',
           userId,
@@ -599,7 +691,7 @@ export async function syncAllWithSupabase(db: EncryptedPillDatabase): Promise<{
   } catch (err) {
     const fullMsg =
       err instanceof Error ? `Supabase sync error: ${err.message}` : 'Supabase sync failed.';
-    console.warn('[Supabase]', fullMsg);
+    logDebugWarn('[Supabase]', fullMsg);
     updateCloudSyncState({
       status: 'error',
       userId,
