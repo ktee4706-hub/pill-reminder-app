@@ -178,8 +178,9 @@ function PillReminderContent() {
       setRefillAlerts(sync.refillAlerts);
 
       if (sync.newlyMissedDoses.length > 0) {
+        const medById = new Map(sync.medications.map((m) => [m.id, m]));
         for (const missedDose of sync.newlyMissedDoses) {
-          void syncDoseLogUpsert(missedDose);
+          void syncDoseLogUpsert(missedDose, medById.get(missedDose.medicationId));
         }
       } else if (getCloudSyncState().pendingRetry) {
         void syncAllWithSupabase(db);
@@ -385,11 +386,11 @@ function PillReminderContent() {
       if (!db) return;
       try {
         const result = await db.markDoseTakenAndDecrementRefill(doseId, new Date().toISOString());
-        await syncDoseLogUpsert(result.event);
         const updatedMed = await db.getMedicationById(result.event.medicationId);
         if (updatedMed) {
           await syncMedicationUpsert(updatedMed);
         }
+        await syncDoseLogUpsert(result.event, updatedMed);
         await refreshState(true);
         if (result.refillAlert) {
           showAlert(
@@ -417,7 +418,8 @@ function PillReminderContent() {
           Date.now() + currentPrivacy.snoozeMinutes * 60_000
         ).toISOString();
         const updated = await db.snoozeDose(doseId, snoozedUntil);
-        await syncDoseLogUpsert(updated);
+        const parentMed = await db.getMedicationById(updated.medicationId);
+        await syncDoseLogUpsert(updated, parentMed);
         await refreshState(true);
       } catch (err) {
         showAlert('Error', err instanceof Error ? err.message : 'Unable to snooze dose.');
@@ -435,7 +437,8 @@ function PillReminderContent() {
       if (!db) return;
       try {
         const updated = await db.markDoseSkipped(doseId, new Date().toISOString());
-        await syncDoseLogUpsert(updated);
+        const parentMed = await db.getMedicationById(updated.medicationId);
+        await syncDoseLogUpsert(updated, parentMed);
         await refreshState(true);
       } catch (err) {
         showAlert('Error', err instanceof Error ? err.message : 'Unable to skip dose.');

@@ -1,4 +1,5 @@
 import { Medication, ScheduleRule } from '../types/models';
+import { toDeterministicUuid } from '../utils/uuid';
 
 const DAY_SHORT_NAMES = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'] as const;
 
@@ -146,5 +147,5 @@ export function generateScheduledTimestamps(
 }
 
 export function buildDoseEventId(medicationId: string, scheduledDate: Date): string {
-  return `${medicationId}__${scheduledDate.toISOString()}`;
+  return toDeterministicUuid(`${medicationId}__${scheduledDate.toISOString()}`);
 }

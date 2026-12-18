@@ -31,10 +31,10 @@ describe('Supabase configuration, RLS sync, and env hygiene', () => {
   });
 
   it('upserts and deletes medications and dose_logs in Supabase for authenticated user', async () => {
-    const upsertMedMock = jest.fn(async () => ({ error: null }));
+    const upsertMedMock = jest.fn(async (_payload: Record<string, unknown>) => ({ error: null }));
     const deleteMedEq2Mock = jest.fn(async () => ({ error: null }));
     const deleteDoseInMock = jest.fn(async () => ({ error: null }));
-    const upsertDoseMock = jest.fn(async () => ({ error: null }));
+    const upsertDoseMock = jest.fn(async (_payload: Record<string, unknown>) => ({ error: null }));
 
     const fromMock = jest.fn((table: string) => {
       if (table === 'medications') {
@@ -65,42 +65,14 @@ describe('Supabase configuration, RLS sync, and env hygiene', () => {
       };
     });
 
+    const userUuid = '11111111-2222-4333-8444-555555555555';
     const signInWithIdTokenMock = jest.fn(async () => ({
-      data: { user: { id: 'user_uuid_1' }, session: null },
+      data: { user: { id: userUuid }, session: null },
       error: null,
     }));
 
-    jest.doMock('../src/lib/supabase', () => ({
-      isSupabaseConfigured: true,
-      getSupabaseConfigDiagnostics: () => ({
-        configured: true,
-        missingVars: [],
-        hasUrl: true,
-        hasKey: true,
-      }),
-      supabase: {
-        auth: {
-          getSession: async () => ({ data: { session: { user: { id: 'user_uuid_1' } } }, error: null }),
-          signInWithIdToken: signInWithIdTokenMock,
-          signOut: async () => ({ error: null }),
-        },
-        from: fromMock,
-      },
-    }));
-
-    // eslint-disable-next-line @typescript-eslint/no-var-requires
-    const sync = require('../src/services/supabaseSync');
-
-    const linked = await sync.signInSupabaseWithGoogleIdToken('google_id_token_xyz');
-    expect(linked).toEqual({ ok: true, userId: 'user_uuid_1', error: null });
-    expect(signInWithIdTokenMock).toHaveBeenCalledWith({
-      provider: 'google',
-      token: 'google_id_token_xyz',
-      nonce: undefined,
-    });
-
     const med: Medication = {
-      id: 'med_supa_1',
+      id: 'med_1797613390156_l05b7',
       name: 'Metformin',
       dosage: '500 mg',
       schedule: { type: 'daily', timesOfDay: ['08:00'] },
@@ -113,20 +85,48 @@ describe('Supabase configuration, RLS sync, and env hygiene', () => {
       updatedAt: '2026-12-17T08:00:00.000Z',
     };
 
-    expect(await sync.syncMedicationUpsert(med)).toBe(true);
-    expect(upsertMedMock).toHaveBeenCalledWith(
-      expect.objectContaining({
-        id: 'med_supa_1',
-        user_id: 'user_uuid_1',
-        name: 'Metformin',
-        total_pills: 30,
+    const uuidRegex =
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+    jest.doMock('../src/lib/supabase', () => ({
+      isSupabaseConfigured: true,
+      getSupabaseConfigDiagnostics: () => ({
+        configured: true,
+        missingVars: [],
+        hasUrl: true,
+        hasKey: true,
       }),
-      { onConflict: 'id' }
-    );
+      supabase: {
+        auth: {
+          getSession: async () => ({ data: { session: { user: { id: userUuid } } }, error: null }),
+          signInWithIdToken: signInWithIdTokenMock,
+          signOut: async () => ({ error: null }),
+        },
+        from: fromMock,
+      },
+    }));
+
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const sync = require('../src/services/supabaseSync');
+
+    const linked = await sync.signInSupabaseWithGoogleIdToken('google_id_token_xyz');
+    expect(linked).toEqual({ ok: true, userId: userUuid, error: null });
+    expect(signInWithIdTokenMock).toHaveBeenCalledWith({
+      provider: 'google',
+      token: 'google_id_token_xyz',
+      nonce: undefined,
+    });
+
+    expect(await sync.syncMedicationUpsert(med)).toBe(true);
+    const syncedMedPayload = upsertMedMock.mock.calls[0][0] as Record<string, unknown>;
+    expect(syncedMedPayload.id).toMatch(uuidRegex);
+    expect(syncedMedPayload.user_id).toBe(userUuid);
+    expect(syncedMedPayload.name).toBe('Metformin');
+    expect(syncedMedPayload.total_pills).toBe(30);
 
     const dose: DoseEvent = {
-      id: 'dose_supa_1',
-      medicationId: 'med_supa_1',
+      id: 'med_1797613390156_l05b7__2026-12-17T08:00:00.000Z',
+      medicationId: 'med_1797613390156_l05b7',
       medicationName: 'Metformin',
       dosage: '500 mg',
       scheduledAt: '2026-12-17T08:00:00.000Z',
@@ -134,17 +134,13 @@ describe('Supabase configuration, RLS sync, and env hygiene', () => {
       actedAt: '2026-12-17T08:05:00.000Z',
     };
     expect(await sync.syncDoseLogUpsert(dose)).toBe(true);
-    expect(upsertDoseMock).toHaveBeenCalledWith(
-      expect.objectContaining({
-        id: 'dose_supa_1',
-        user_id: 'user_uuid_1',
-        medication_id: 'med_supa_1',
-        status: 'taken',
-      }),
-      { onConflict: 'id' }
-    );
+    const syncedDosePayload = upsertDoseMock.mock.calls[0][0] as Record<string, unknown>;
+    expect(syncedDosePayload.id).toMatch(uuidRegex);
+    expect(syncedDosePayload.medication_id).toBe(syncedMedPayload.id);
+    expect(syncedDosePayload.user_id).toBe(userUuid);
+    expect(syncedDosePayload.status).toBe('taken');
 
-    expect(await sync.syncMedicationDelete('med_supa_1')).toBe(true);
+    expect(await sync.syncMedicationDelete('med_1797613390156_l05b7')).toBe(true);
     expect(deleteDoseInMock).toHaveBeenCalledWith('status', ['pending', 'snoozed']);
     expect(deleteMedEq2Mock).toHaveBeenCalledTimes(1);
   });
@@ -311,5 +307,19 @@ describe('Supabase configuration, RLS sync, and env hygiene', () => {
     }
     expect(appSrc).not.toContain('Cloud Sync');
     expect(appSrc).not.toContain('with Supabase');
+  });
+
+  it('generates valid RFC 4122 UUIDs and preserves already-valid UUIDs across medications and dose_logs', () => {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const { ensureUuid, generateUuidV4, isValidUuid } = require('../src/utils/uuid');
+    const generated = generateUuidV4();
+    expect(isValidUuid(generated)).toBe(true);
+    expect(ensureUuid(generated.toUpperCase())).toBe(generated);
+
+    const legacyUuidA = ensureUuid('med_1797613390156_l05b7');
+    const legacyUuidB = ensureUuid('med_1797613390156_l05b7');
+    expect(isValidUuid(legacyUuidA)).toBe(true);
+    expect(legacyUuidA).toBe(legacyUuidB);
+    expect(legacyUuidA).not.toContain('med_');
   });
 });

@@ -1,6 +1,7 @@
 import { getSupabaseConfigDiagnostics, isSupabaseConfigured, supabase } from '../lib/supabase';
 import { EncryptedPillDatabase } from '../storage/database';
 import { DoseEvent, GoogleAuthProfile, Medication, ScheduleRule } from '../types/models';
+import { ensureUuid } from '../utils/uuid';
 
 export interface SupabaseMedicationRow {
   id: string;
@@ -114,8 +115,8 @@ export function resetCloudSyncStateForTest(): void {
 
 export function toMedicationRow(med: Medication, userId: string): SupabaseMedicationRow {
   return {
-    id: med.id,
-    user_id: userId,
+    id: ensureUuid(med.id),
+    user_id: ensureUuid(userId),
     name: med.name,
     dosage: med.dosage,
     instructions: med.instructions ?? null,
@@ -136,7 +137,7 @@ export function fromMedicationRow(
   existingLocal?: Medication
 ): Medication {
   return {
-    id: row.id,
+    id: existingLocal?.id ?? row.id,
     name: row.name,
     dosage: row.dosage,
     instructions: row.instructions ?? existingLocal?.instructions ?? undefined,
@@ -154,9 +155,9 @@ export function fromMedicationRow(
 
 export function toDoseLogRow(dose: DoseEvent, userId: string): SupabaseDoseLogRow {
   return {
-    id: dose.id,
-    user_id: userId,
-    medication_id: dose.medicationId,
+    id: ensureUuid(dose.id),
+    user_id: ensureUuid(userId),
+    medication_id: ensureUuid(dose.medicationId),
     medication_name: dose.medicationName,
     dosage: dose.dosage,
     patient_label: dose.patientLabel ?? null,
@@ -170,8 +171,8 @@ export function toDoseLogRow(dose: DoseEvent, userId: string): SupabaseDoseLogRo
 
 export function fromDoseLogRow(row: SupabaseDoseLogRow, existingLocal?: DoseEvent): DoseEvent {
   return {
-    id: row.id,
-    medicationId: row.medication_id,
+    id: existingLocal?.id ?? row.id,
+    medicationId: existingLocal?.medicationId ?? row.medication_id,
     medicationName: row.medication_name ?? existingLocal?.medicationName ?? 'Medication',
     dosage: row.dosage ?? existingLocal?.dosage ?? '',
     patientLabel: row.patient_label ?? existingLocal?.patientLabel ?? undefined,
@@ -439,10 +440,11 @@ export async function syncMedicationDelete(medicationId: string): Promise<boolea
   }
 
   try {
+    const remoteMedicationId = ensureUuid(medicationId);
     const doseDelRes = await supabase
       .from('dose_logs')
       .delete()
-      .eq('medication_id', medicationId)
+      .eq('medication_id', remoteMedicationId)
       .eq('user_id', userId)
       .in('status', ['pending', 'snoozed']);
 
@@ -453,7 +455,7 @@ export async function syncMedicationDelete(medicationId: string): Promise<boolea
     const { error } = await supabase
       .from('medications')
       .delete()
-      .eq('id', medicationId)
+      .eq('id', remoteMedicationId)
       .eq('user_id', userId);
 
     if (error) {
@@ -487,7 +489,10 @@ export async function syncMedicationDelete(medicationId: string): Promise<boolea
   }
 }
 
-export async function syncDoseLogUpsert(dose: DoseEvent): Promise<boolean> {
+export async function syncDoseLogUpsert(
+  dose: DoseEvent,
+  parentMedication?: Medication | null
+): Promise<boolean> {
   const userId = await getAuthenticatedUserId();
   if (!supabase || !userId) {
     if (isSupabaseConfigured) {
@@ -497,11 +502,25 @@ export async function syncDoseLogUpsert(dose: DoseEvent): Promise<boolean> {
   }
 
   try {
-    const { error } = await upsertRowsWithSchemaFallback(
+    let { error } = await upsertRowsWithSchemaFallback(
       'dose_logs',
       [toDoseLogRow(dose, userId)],
       unsupportedDoseLogColumns
     );
+
+    if (error?.code === '23503' && parentMedication) {
+      await upsertRowsWithSchemaFallback(
+        'medications',
+        [toMedicationRow(parentMedication, userId)],
+        unsupportedMedicationColumns
+      );
+      ({ error } = await upsertRowsWithSchemaFallback(
+        'dose_logs',
+        [toDoseLogRow(dose, userId)],
+        unsupportedDoseLogColumns
+      ));
+    }
+
     if (error) {
       const message = `Supabase dose_logs write failed (${error.code || 'error'}): ${error.message}`;
       logDebugWarn('[Supabase]', message);
@@ -579,12 +598,12 @@ export async function syncAllWithSupabase(db: EncryptedPillDatabase): Promise<{
     }
 
     const localMeds = await db.getAllMedications();
-    const localMedMap = new Map(localMeds.map((m) => [m.id, m]));
+    const localMedBySyncUuid = new Map(localMeds.map((m) => [ensureUuid(m.id), m]));
     const remoteMeds = (remoteMedsRes.data ?? []) as SupabaseMedicationRow[];
-    const remoteMedMap = new Map(remoteMeds.map((r) => [r.id, r]));
+    const remoteMedMap = new Map(remoteMeds.map((r) => [ensureUuid(r.id), r]));
 
     for (const row of remoteMeds) {
-      const localMed = localMedMap.get(row.id);
+      const localMed = localMedBySyncUuid.get(ensureUuid(row.id));
       const remoteMed = fromMedicationRow(row, localMed);
       if (
         !localMed ||
@@ -597,7 +616,7 @@ export async function syncAllWithSupabase(db: EncryptedPillDatabase): Promise<{
 
     const medsToPush: SupabaseMedicationRow[] = [];
     for (const localMed of localMeds) {
-      const remoteRow = remoteMedMap.get(localMed.id);
+      const remoteRow = remoteMedMap.get(ensureUuid(localMed.id));
       if (
         !remoteRow ||
         (remoteRow.updated_at &&
@@ -626,12 +645,12 @@ export async function syncAllWithSupabase(db: EncryptedPillDatabase): Promise<{
     }
 
     const localDoses = await db.getAllDoseEvents();
-    const localDoseMap = new Map(localDoses.map((d) => [d.id, d]));
+    const localDoseBySyncUuid = new Map(localDoses.map((d) => [ensureUuid(d.id), d]));
     const remoteDoses = (remoteDosesRes.data ?? []) as SupabaseDoseLogRow[];
-    const remoteDoseMap = new Map(remoteDoses.map((r) => [r.id, r]));
+    const remoteDoseMap = new Map(remoteDoses.map((r) => [ensureUuid(r.id), r]));
 
     for (const row of remoteDoses) {
-      const localDose = localDoseMap.get(row.id);
+      const localDose = localDoseBySyncUuid.get(ensureUuid(row.id));
       const remoteDose = fromDoseLogRow(row, localDose);
       if (!localDose || (localDose.status === 'pending' && remoteDose.status !== 'pending')) {
         await db.upsertDoseEvent(remoteDose);
@@ -640,7 +659,7 @@ export async function syncAllWithSupabase(db: EncryptedPillDatabase): Promise<{
 
     const dosesToPush = localDoses
       .filter((localDose) => {
-        const remoteRow = remoteDoseMap.get(localDose.id);
+        const remoteRow = remoteDoseMap.get(ensureUuid(localDose.id));
         if (!remoteRow) return true;
         if (remoteRow.status === 'pending' && localDose.status !== 'pending') return true;
         if (

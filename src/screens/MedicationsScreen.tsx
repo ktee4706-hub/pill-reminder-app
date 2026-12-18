@@ -14,6 +14,7 @@ import { useDialog } from '../context/DialogContext';
 import { formatScheduleSummary, parseTimeOfDay } from '../services/scheduler';
 import { Colors, Spacing, Typography } from '../theme/accessibility';
 import { Medication, ScheduleRule, ScheduleType } from '../types/models';
+import { generateUuidV4 } from '../utils/uuid';
 
 interface Props {
   medications: Medication[];
@@ -185,7 +186,7 @@ export const MedicationsScreen: React.FC<Props> = ({
           };
 
     const med: Medication = {
-      id: existing?.id ?? `med_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      id: existing?.id ?? generateUuidV4(),
       name: name.trim(),
       dosage: dosage.trim(),
       patientLabel: patientLabel.trim() || undefined,
